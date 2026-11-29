@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import lite_mission as lite
 import lite_opencode as mcp
 import lite_opencode_consumer as consumer
+from lite_profiles import proposal as verify_proposal, task_prompt
 
 
 def call(tool, **arguments):
@@ -163,6 +164,28 @@ class ConsumerRouting(unittest.TestCase):
         for invalid in [test.replace(b', 11', b', 10'), test + b'print("extra")\n']:
             with self.assertRaisesRegex(ValueError, 'regression_not_admitted'):
                 consumer.vet_regression(invalid, selector)
+
+    def test_narrow_prompt_does_not_narrow_full_file_edit_validation(self):
+        self.register_policy()
+        task = consumer.ConsumerTask(self.local_preview()['id'])
+        contract = task.policy('implementation', None)['tasks'][0]
+        contract['prompt_context'] = 'approved_edits'
+        source = (b'import math\n\ndef value():\n    return 10\n\n'
+                  b'def unapproved():\n    return "private marker"\n' + b'# commentary\n' * 1500)
+        files = {'module.py': source}
+        prompt = task_prompt(contract, files, '')
+        self.assertLess(len(prompt.encode()), 14000)
+        self.assertIn('import math', prompt)
+        self.assertIn('def value():', prompt)
+        self.assertNotIn('private marker', prompt)
+        artifact = {'task_id': contract['id'], 'status': 'proposal', 'edits': [{
+            'path': 'module.py', 'operation': 'replace', 'old': '"private marker"', 'new': '"changed"'}]}
+        with self.assertRaisesRegex(ValueError, 'symbol_scope'):
+            verify_proposal(json.dumps(artifact), contract, files, contract['allowed_edits'])
+        contract = task.policy('tests', {'run_id': 'irrelevant', 'candidate_sha256': 'a' * 64,
+                                        'candidate_inventory': {'tests/test_value.py': None}})['tasks'][0]
+        contract['prompt_context'] = 'approved_edits'
+        self.assertNotIn('private marker', task_prompt(contract, files, ''))
 
     def github_registry(self, **overrides):
         self.register_policy('one', 'two')

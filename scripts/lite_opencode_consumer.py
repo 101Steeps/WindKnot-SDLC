@@ -140,6 +140,9 @@ class ConsumerTask:
             task['allowed_imports'] = ['unittest', self.spec['module']]
         else:
             scope['symbols'] = [self.spec['symbol']]
+        if self.git_selector:
+            # The full file remains in the verified input inventory and snapshot.
+            task['prompt_context'] = 'approved_edits'
         result = {'schema_version': 2, 'mission_id': self.proposal, 'change_id': self.task,
                    'consumer_root': str(self.root), 'local_inference': True, 'inputs': inputs,
                    'admission_sha256': self.binding, 'tasks': [task]}
