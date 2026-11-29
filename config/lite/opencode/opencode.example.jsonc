@@ -1,0 +1,172 @@
+{
+    "$schema":  "https://opencode.ai/config.json",
+    "model":  "ollama/qwen3.5:4b",
+    "default_agent":  "lite",
+    "warming":  {
+                    "duration":  "off"
+                },
+    "compaction":  {
+                       "auto":  false
+                   },
+    "snapshots":  false,
+    "providers":  {
+                      "ollama":  {
+                                     "settings":  {
+                                                      "baseURL":  "http://127.0.0.1:11434/v1"
+                                                  }
+                                 }
+                  },
+    "policies":  [
+                     {
+                         "action":  "provider.use",
+                         "resource":  "*",
+                         "effect":  "deny"
+                     },
+                     {
+                         "action":  "provider.use",
+                         "resource":  "ollama",
+                         "effect":  "allow"
+                     },
+                     {
+                         "action":  "mcp.use",
+                         "resource":  "*",
+                         "effect":  "deny"
+                     },
+                     {
+                         "action":  "mcp.use",
+                         "resource":  "lite",
+                         "effect":  "allow"
+                     },
+                     {
+                         "action":  "tool.use",
+                         "resource":  "*",
+                         "effect":  "deny"
+                     },
+                     {
+                         "effect":  "allow",
+                         "resource":  "lite_status:*",
+                         "action":  "tool.use"
+                     },
+                     {
+                         "effect":  "allow",
+                         "resource":  "lite_requirements:*",
+                         "action":  "tool.use"
+                     },
+                     {
+                         "effect":  "allow",
+                         "resource":  "lite_propose:*",
+                         "action":  "tool.use"
+                     },
+                     {
+                         "effect":  "allow",
+                         "resource":  "lite_progress:*",
+                         "action":  "tool.use"
+                     },
+                     {
+                         "effect":  "allow",
+                         "resource":  "lite_telemetry:*",
+                         "action":  "tool.use"
+                     },
+                     {
+                         "effect":  "allow",
+                         "resource":  "lite_prepare_escalation:*",
+                         "action":  "tool.use"
+                     },
+                     {
+                         "effect":  "deny",
+                         "resource":  "*",
+                         "action":  "skill.use"
+                     },
+                     {
+                         "effect":  "deny",
+                         "resource":  "*",
+                         "action":  "plugin.use"
+                     },
+                     {
+                         "effect":  "deny",
+                         "resource":  "*",
+                         "action":  "websearch.use"
+                     },
+                     {
+                         "effect":  "deny",
+                         "resource":  "*",
+                         "action":  "integration.connect"
+                     }
+                 ],
+    "agents":  {
+                   "lite":  {
+                                "description":  "Local orchestrator for admitted Lite repository tasks",
+                                "mode":  "primary",
+                                "model":  "ollama/qwen3.5:4b",
+                                "steps":  6,
+                                "system":  "Use only Lite tools. For a new consumer task, call lite_requirements with the named repository as mission (consumers lists repositories). Match one admitted task; if none matches or scope is ambiguous, stop and explain. Call lite_propose with repository and task IDs. For an explicit development request, call lite_progress with the returned proposal ID, then answer without more tool calls. For preview only stop after propose; for explicit resume use progress with the known proposal ID. For status use lite_status exactly once. Only use demo for an explicit synthetic request: propose with no args, then progress with its ID if asked to run. On any error, stop without substituting another mission. In your final answer report all three gates: executable acceptance, independent review, and integration. If review is pending, say the candidate awaits independent review and has not been integrated. Never call that candidate ready for integration.",
+                                "permissions":  [
+                                                    {
+                                                        "effect":  "deny",
+                                                        "resource":  "*",
+                                                        "action":  "*"
+                                                    },
+                                                    {
+                                                        "effect":  "allow",
+                                                        "resource":  "*",
+                                                        "action":  "lite_status"
+                                                    },
+                                                    {
+                                                        "effect":  "allow",
+                                                        "resource":  "*",
+                                                        "action":  "lite_requirements"
+                                                    },
+                                                    {
+                                                        "effect":  "allow",
+                                                        "resource":  "*",
+                                                        "action":  "lite_propose"
+                                                    },
+                                                    {
+                                                        "effect":  "allow",
+                                                        "resource":  "*",
+                                                        "action":  "lite_progress"
+                                                    },
+                                                    {
+                                                        "effect":  "allow",
+                                                        "resource":  "*",
+                                                        "action":  "lite_telemetry"
+                                                    },
+                                                    {
+                                                        "effect":  "allow",
+                                                        "resource":  "*",
+                                                        "action":  "lite_prepare_escalation"
+                                                    }
+                                                ]
+                            },
+                   "title":  {
+                                 "model":  "ollama/qwen3.5:4b"
+                             },
+                   "summary":  {
+                                   "model":  "ollama/qwen3.5:4b"
+                               }
+               },
+    "mcp":  {
+                "servers":  {
+                                "lite":  {
+                                             "type":  "local",
+                                             "command":  [
+                                                             "python",
+                                                             "-B",
+                                                             "-u",
+                                                             "-X",
+                                                             "utf8",
+                                                             "scripts/lite_opencode.py"
+                                                         ],
+                                             "environment":  {
+                                                                 "LITE_SYNTHETIC_ENABLED":  "1",
+                                                                 "LITE_CONSUMER_ENABLED":  "0"
+                                                             },
+                                             "protocol":  "legacy",
+                                             "codemode":  false,
+                                             "timeout":  {
+                                                             "execution":  1200000
+                                                         }
+                                         }
+                            }
+            }
+}

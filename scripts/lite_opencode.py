@@ -1,0 +1,286 @@
+"""Project-local stdio MCP adapter for bounded Lite missions."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import lite_mission as lite
+from lite_opencode_consumer import ConsumerTask, requirements as consumer_requirements
+from lite_opencode_consumer import read_json, safe
+from lite_opencode_workflow import next_action
+from lite_profiles import IDENTIFIER, compact, read_execution, record_execution, register_evidence
+
+
+WORK = lite.ROOT / '.local/v5-opencode'
+BASE = WORK / 'baseline'
+FIXTURE = lite.ROOT / 'fixtures/lite-qualification'
+MISSION = 'v5-opencode-synthetic'
+PROPOSAL = 'omit-missing-measurements'
+PHASES = ('implementation', 'tests', 'repair')
+REQUIREMENT = ('In select_values, omit None entries from the measurements before applying '
+               'inclusive bounds. Preserve ordering, duplicates, bound parsing, public signatures '
+               'and validation errors. Change only select_values; do not add imports.')
+SOURCE = 'bounds.py'
+TEST = 'tests/test_bounds.py'
+DRIVERS = ('check_bounds.py', 'check_missing_measurements.py')
+IMAGE = 'sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34'
+BASELINE_SHA = '3b7b30727fdb860e2da92ab655798e9fa4d80f23c2b886eda26ce9ccafcb7395'
+
+
+def current(mission):
+    if mission not in ('demo', 'qualification'):
+        return ConsumerTask(mission).current()
+    if mission == 'qualification':
+        return 'q4', lite.resume('v41-q4')
+    for phase in reversed(PHASES):
+        run = 'v5-' + phase
+        if safe(lite.STORE / run).exists():
+            return phase, lite.resume(run)
+    return None, None
+
+
+def status(mission):
+    if mission not in ('demo', 'qualification'):
+        return ConsumerTask(mission).status()
+    phase, receipt = current(mission)
+    if receipt is None:
+        return {'mission_id': MISSION, 'status': 'not_started', 'next_action': 'implement'}
+    result = compact(receipt)
+    if mission == 'demo':
+        result['next_action'] = next_action(phase, receipt['status'], receipt['execution'])
+    return result
+
+
+def requirements(mission):
+    if mission not in ('demo', 'qualification'):
+        return consumer_requirements(mission)
+    if mission == 'demo':
+        return {'id': PROPOSAL, 'requirement': REQUIREMENT,
+                'acceptance': ['Gemma test asserts omission on an unbounded list; baseline red',
+                               'Gemma test and trusted compatibility checks pass offline']}
+    _, receipt = current(mission)
+    policy = lite.strict_json((lite.STORE / receipt['run_id'] / 'mission.json').read_text(encoding='utf-8'))
+    return [{'id': task['id'], 'requirement': task['requirement'], 'checks': task['required_checks']}
+            for task in policy['tasks']]
+
+
+def proposal(repository=None, task=None):
+    if repository is not None or task is not None:
+        if repository is None or task is None or '--' in repository or '--' in task:
+            raise ValueError('repository_and_task_required')
+        return ConsumerTask(repository + '--' + task).preview()
+    return {**requirements('demo'), 'stages': ['implementation', 'test_authorship',
+                                              'offline_acceptance', 'one_executable_repair_if_needed'],
+            'production_scope': 'bounds.py:select_values', 'test_scope': TEST}
+
+
+def start(phase, parent):
+    inventory = {SOURCE: {'role': 'production', 'sha256': BASELINE_SHA},
+                 TEST: {'role': 'test', 'sha256': None, 'synthetic_vetted': True}}
+    test_stage = phase == 'tests'
+    path = TEST if test_stage else SOURCE
+    base_hash = (parent['candidate_inventory'][path] if parent else inventory[path]['sha256'])
+    scope = {'role': inventory[path]['role'], 'base_sha256': base_hash,
+             'operation': 'create' if test_stage else 'modify'}
+    if not test_stage:
+        scope['symbols'] = ['select_values']
+    task = {'id': 'v5-' + phase, 'route': 'local_model',
+            'stage': {'implementation': 'implementation', 'tests': 'test_authorship',
+                      'repair': 'executable_repair'}[phase],
+            'profile': 'test_only' if test_stage else 'bounded_functional',
+            'requirement': REQUIREMENT, 'allowed_edits': {path: scope},
+            'required_checks': ['v5-tests-red', 'v5-' + ('repair' if phase == 'repair' else 'tests') + '-check']}
+    if test_stage:
+        task.update(allowed_imports=['unittest', 'bounds'], requirement=(
+            'Create one unittest regression that imports select_values from bounds. Call it '
+            'without lower or upper on a list with None intermixed with repeated numeric values '
+            'in non-sorted order. Assert that only None is omitted while order and duplicates '
+            'are preserved. Do not include a bounded None case in this test because it raises '
+            'on the baseline. Do not use mocks, new dependencies, or a main entry point.'))
+    policy = {'schema_version': 2, 'mission_id': MISSION, 'change_id': PROPOSAL,
+              'consumer_root': str(BASE), 'local_inference': True, 'inputs': inventory, 'tasks': [task]}
+    if parent:
+        policy['parent'] = {key: parent[key] for key in ('run_id', 'candidate_sha256')}
+    if phase == 'repair':
+        proof_path = WORK / 'v5-tests-check.acceptance.json'
+        failure = read_execution(proof_path, parent, BASE)
+        task.update(parent_task_id='v5-tests', failure=(
+            'The offline suite failed on the exact parent. Ensure None entries are skipped '
+            'before any comparisons for both bounded and unbounded calls. Preserve existing '
+            'bound validation and order. Do not change the regression test.'),
+            evidence={**{key: failure[key] for key in ('candidate_sha256', 'exit_code', 'selector_id')},
+                      'sha256': register_evidence(proof_path)['evidence_sha256']})
+    with safe(WORK / (task['id'] + '.json')).open('xb') as contract:
+        contract.write(json.dumps(policy).encode('utf-8'))
+    lite.run(contract.name, task['id'])
+
+
+def evaluate(selector, receipt):
+    proof_path = safe(WORK / (selector + '.acceptance.json'))
+    if not proof_path.exists():
+        shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-File',
+                        str(lite.ROOT / 'scripts/Invoke-LiteQualification.ps1'), selector],
+                       cwd=lite.ROOT, capture_output=True, check=True, timeout=120)
+    proof = lite.strict_json(proof_path.read_text(encoding='ascii'))
+    dependencies = {name: lite.sha(safe(BASE / name).read_bytes()) for name in DRIVERS}
+    if (proof['selector_id'] != selector or proof['image'] != IMAGE
+            or proof['run_id'] != receipt['run_id'] or proof['candidate_sha256'] != receipt['candidate_sha256']
+            or proof['driver_sha256'] != dependencies[DRIVERS[-1]]
+            or proof['execution_inputs'] != dependencies
+            or proof['stderr_sha256'] != lite.sha(safe(WORK / (selector + '.stderr.txt')).read_bytes())
+            or proof['test_sha256'] != receipt['candidate_inventory'][TEST]):
+        raise ValueError('unbound_offline_evidence')
+    if selector == 'v5-tests-red':
+        if proof['exit_code'] != 1 or proof['source_sha256'] != BASELINE_SHA:
+            raise ValueError('regression_did_not_fail_as_expected_on_baseline')
+    else:
+        if proof['exit_code'] not in (0, 1):
+            raise ValueError('offline_evaluator_did_not_complete_suite')
+        record_execution(receipt['run_id'], proof_path)
+
+
+@contextmanager
+def progress_lock():
+    safe(WORK).mkdir(parents=True, exist_ok=True)
+    lock = safe(WORK / 'progress.lock')
+    try:
+        handle = lock.open('x', encoding='ascii')
+    except FileExistsError:
+        raise ValueError('progress_busy_or_interrupted') from None
+    try:
+        with handle:
+            handle.write(str(os.getpid()))
+        yield
+    finally:
+        lock.unlink()
+
+
+def progress(proposal):
+    if proposal != PROPOSAL:
+        task = ConsumerTask(proposal)
+        if os.environ.get('LITE_CONSUMER_ENABLED') != '1':
+            raise ValueError('consumer_progress_not_enabled_by_launcher')
+        with progress_lock():
+            return task.progress()
+    if os.environ.get('LITE_SYNTHETIC_ENABLED') != '1':
+        raise ValueError('synthetic_progress_not_enabled_by_launcher')
+    with progress_lock():
+        safe(BASE / 'tests').mkdir(parents=True, exist_ok=True)
+        for name in (SOURCE, *DRIVERS):
+            content = (FIXTURE / name).read_bytes()
+            path = safe(BASE / name)
+            if not path.exists():
+                with path.open('xb') as output:
+                    output.write(content)
+            if path.read_bytes() != content:
+                raise ValueError('synthetic_baseline_or_evaluator_changed')
+        for _ in range(6):
+            phase, receipt = current('demo')
+            action = next_action(phase, receipt['status'] if receipt else None,
+                                 receipt['execution'] if receipt else None)
+            if action in ('complete', 'blocked'):
+                return status('demo')
+            if action == 'validate':
+                if phase == 'tests':
+                    evaluate('v5-tests-red', receipt)
+                evaluate('v5-' + phase + '-check', receipt)
+            else:
+                start({'implement': 'implementation', 'author_tests': 'tests', 'repair': 'repair'}[action],
+                      receipt)
+        return status('demo')
+
+
+def telemetry(mission):
+    consumer = None if mission in ('demo', 'qualification') else ConsumerTask(mission)
+    _, receipt = consumer.current() if consumer else current(mission)
+    gemma = None
+    if receipt:
+        report = subprocess.run([sys.executable, '-B', str(lite.ROOT / 'scripts/Invoke-LiteMission.py'),
+                                 '--metrics', receipt['run_id'], '--compact-metrics'],
+                                cwd=lite.ROOT, check=True, capture_output=True, timeout=20)
+        gemma = json.loads(report.stdout)['mission_observed'].get('local')
+    planning_path = safe((consumer.directory if consumer else WORK) / 'planning-usage.json')
+    planning = None
+    if mission != 'qualification' and planning_path.is_file():
+        usage = read_json(planning_path)
+        if not consumer or usage.get('mission_id') == mission:
+            planning = {key: usage[key] for key in ('session_id', 'totals', 'pending_assistant_rows')}
+    return {'gemma_engineering': gemma, 'opencode_planning': planning}
+
+
+def prepare_escalation(mission):
+    state = status(mission)
+    evidence = {}
+    if state.get('candidate_sha256'):
+        base = '.local/lite/' + state['run_id']
+        evidence['sealed_diff'] = base + '/candidate.patch'
+        if state.get('execution') in ('executable_pass', 'executable_fail'):
+            evidence['bound_execution'] = base + '/execution.json'
+    return {'state': state, 'requirements': requirements(mission), 'local_evidence': evidence,
+            'specialist': 'Codex', 'dispatch': False,
+            'required_authority': ['owner approval', 'scope and disclosure approval', 'budget/reserve']}
+
+
+ID_ARG = {'type': 'string', 'pattern': '^[A-Za-z0-9_-]{1,64}$', 'maxLength': 64}
+TOOLS = {
+    'status': ('Read verified state for a proposal ID, demo (V5 synthetic), or qualification (V4.1 Q4).',
+               {'mission': ID_ARG}, status),
+    'requirements': ('List admitted tasks by repository ID, read a proposal requirement by proposal ID, '
+                     'or list repository IDs with mission "consumers". Also accepts demo and qualification.',
+                     {'mission': ID_ARG}, requirements),
+    'propose': ('Preview an admitted task by repository and task IDs from requirements. Omit both only for demo.',
+                {'repository': ID_ARG, 'task': ID_ARG}, proposal),
+    'progress': ('Start or resume the bounded workflow using the exact ID returned by propose.',
+                 {'proposal': ID_ARG}, progress),
+    'telemetry': ('Read separate Gemma and completed OpenCode planning usage by proposal ID, demo or qualification.',
+                  {'mission': ID_ARG}, telemetry),
+    'prepare_escalation': ('Prepare local escalation metadata; never dispatch.',
+                           {'mission': ID_ARG}, prepare_escalation),
+}
+
+
+def reply(method, params):
+    if method == 'initialize':
+        return {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'lite', 'version': '5.1.0'}}
+    if method == 'ping':
+        return {}
+    if method == 'tools/list':
+        return {'tools': [{'name': name, 'description': description, 'inputSchema': {
+            'type': 'object', 'properties': properties, 'required': [] if name == 'propose' else list(properties),
+            'additionalProperties': False}} for name, (description, properties, _) in TOOLS.items()]}
+    _, schema, operation = TOOLS[params['name']]
+    args = params.get('arguments', {})
+    name = params['name']
+    if (not isinstance(args, dict) or not args.keys() <= schema.keys()
+            or (name != 'propose' and args.keys() != schema.keys())
+            or any(not isinstance(value, str) or not IDENTIFIER.fullmatch(value) for value in args.values())):
+        raise ValueError('invalid_tool_arguments')
+    return {'content': [{'type': 'text', 'text': json.dumps(operation(**args))}]}
+
+
+def serve():
+    os.chdir(lite.ROOT)
+    for line in sys.stdin:
+        request = lite.strict_json(line)
+        if 'id' not in request:
+            continue
+        response = {'jsonrpc': '2.0', 'id': request['id']}
+        method = request.get('method')
+        if method not in ('initialize', 'ping', 'tools/list', 'tools/call'):
+            response['error'] = {'code': -32601, 'message': 'Method not found'}
+        else:
+            try:
+                response['result'] = reply(method, request.get('params', {}))
+            except (KeyError, OSError, ValueError, SyntaxError, TypeError, subprocess.SubprocessError) as error:
+                message = str(error) if type(error) is ValueError and str(error).isidentifier() else 'operation_unavailable'
+                print(f'{method}: {message} ({type(error).__name__})', file=sys.stderr, flush=True)
+                response['result'] = {'isError': True, 'content': [{'type': 'text', 'text': message}]}
+        print(json.dumps(response), flush=True)
+
+
+if __name__ == '__main__':
+    serve()
