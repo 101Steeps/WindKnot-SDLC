@@ -27,3 +27,22 @@ Retrieval is an anonymous HTTPS GET to the fixed GitHub issue API; no redirects,
 From the dedicated workspace with the matching V2 CLI, use `& $v2 debug config`, `& $v2 debug agents`, `& $v2 models` and `& $v2 mcp list`. For an isolated CLI check use `--standalone` before the subcommand and a clean OpenCode data/config home. Inspect the actual location and configuration sources, verify that every offered model has provider `ollama`, and confirm the `lite` MCP connection and six operations in the live session or its local diagnostic log. A one-shot standalone `mcp list` can show no connected servers before the session initializes its location; a config document alone does not prove a connection.
 
 The only allowed tool actions are `lite_status`, `lite_requirements`, `lite_propose`, `lite_progress`, `lite_telemetry` and `lite_prepare_escalation`. Shell, file modification, subagent, external web and other MCP operations should be unavailable. Stop if any is offered. Title and summary use the locally configured Qwen model where invoked; cloud providers are denied. Before using any real data, check inherited global, managed and connected-account policy. Broader policy can override a project profile. OpenCode policy is an additional interface constraint; the harness admission policy and Docker execution controls are separate.
+
+## Alpha limitations and trust boundaries
+
+- GitHub issue execution requires owner-approved repository registration,
+  issue fingerprints, development scopes and acceptance criteria.
+- Executable acceptance is not independent code review or permission
+  to integrate a candidate.
+- Literal acceptance relies on candidate subprocess output and is not
+  designed to establish correctness against deliberately adversarial code.
+- Use trusted repositories and reviewed inputs. Offline execution controls
+  are defence in depth, not a guarantee against hostile code.
+- Generated regression tests may depend on the acceptance environment.
+  Qualify standalone tests against the target repository before integration.
+- Scoped prompt context currently applies to the Git patch selector.
+  Larger or dependency-heavy tasks may require escalation.
+- Restart the MCP backend after engine updates to avoid stale imports.
+- Failed missions may require owner-controlled, evidence-preserving recovery.
+- Acceptance requires the configured, locally available container images.
+- Fresh-install qualification remains outstanding.
