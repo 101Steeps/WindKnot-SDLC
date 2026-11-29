@@ -29,7 +29,7 @@ def issue_identity(url):
     return match[1].lower(), int(match[2])
 
 
-def fetch_issue(url):
+def read_issue(url):
     identity, number = issue_identity(url)
     endpoint = f'https://api.github.com/repos/{identity}/issues/{number}'
     request = Request(endpoint, method='GET', headers={
@@ -63,11 +63,16 @@ def fetch_issue(url):
             'github_issue_identity_mismatch')
     require(issue_identity(issue['html_url']) == (identity, number), 'github_issue_identity_mismatch')
     require('pull_request' not in issue, 'github_url_is_not_an_issue')
-    require(issue.get('state') == 'open', 'github_issue_not_open')
-    require(isinstance(issue.get('title'), str)
+    require(issue.get('state') in ('open', 'closed') and isinstance(issue.get('title'), str)
             and (issue.get('body') is None or isinstance(issue['body'], str)),
             'invalid_github_issue_response')
-    return {'title': issue['title'], 'body': issue.get('body') or ''}
+    return {key: issue.get(key) for key in ('state', 'title', 'body')}
+
+
+def fetch_issue(url):
+    issue = read_issue(url)
+    require(issue['state'] == 'open', 'github_issue_not_open')
+    return {'title': issue['title'], 'body': issue['body'] or ''}
 
 
 def registration(identity):
