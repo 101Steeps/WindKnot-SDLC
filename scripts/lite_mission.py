@@ -143,7 +143,7 @@ def validate(old, new):
 
 
 def git_check(directory, patch, apply=False):
-    command = ['git', '-c', 'core.hooksPath=NUL', 'apply', '--no-index', '--whitespace=nowarn']
+    command = ['git', '-c', 'core.hooksPath=NUL', '-c', 'core.autocrlf=input', 'apply', '--no-index', '--whitespace=nowarn']
     if not apply:
         command.append('--check')
     result = subprocess.run(command + [str(patch.resolve())], cwd=directory, capture_output=True, timeout=15)
