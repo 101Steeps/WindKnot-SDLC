@@ -114,27 +114,35 @@ def persist(key, record):
     return key
 
 
-def rejected(repository, scope, reason):
+def rejected(repository, scope, reason, *, issue=None):
     from lite_opencode_consumer import encode
     # IDs have already been validated by the MCP schema. Never persist free text.
     record = {'status': 'rejected', 'repository': repository, 'scope': scope, 'reason': reason}
+    if issue is not None:
+        record['issue'] = issue
     key = 'deny-' + lite.sha(encode(record))[:32]
     return {'id': persist(key, record), **record, 'next_action': 'prepare_escalation'}
 
 
 def propose(repository, scope, requirement):
-    from lite_opencode_consumer import ConsumerTask, encode
     require(isinstance(requirement, str) and 0 < len(requirement.strip()) <= 1500,
-            'invalid_requirement')
+             'invalid_requirement')
     lite.scan('request.txt', requirement.encode('utf-8'))
+    # A request selects a scope; it cannot replace owner-written behaviour or checks.
+    admission = admit_scope(repository, scope)
+    return admission if isinstance(admission, dict) else admission.preview()
+
+
+def admit_scope(repository, scope, *, issue=None):
+    from lite_opencode_consumer import ConsumerTask, encode
     try:
         record, _ = context(repository, scope)
     except (ValueError, OSError, KeyError, TypeError, SyntaxError) as error:
         reason = str(error)
-        return rejected(repository, scope, reason if reason.isidentifier() else 'admission_unavailable')
-    # A request selects a scope; it cannot replace owner-written behaviour or checks.
+        return rejected(repository, scope, reason if reason.isidentifier() else 'admission_unavailable',
+                        issue=issue)
     key = 'local-' + lite.sha(encode(record))[:32]
-    return ConsumerTask(persist(key, record)).preview()
+    return ConsumerTask(persist(key, record))
 
 
 def load(key):
