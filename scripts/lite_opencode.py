@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import lite_mission as lite
+import lite_opencode_policy as local
 from lite_opencode_consumer import ConsumerTask, requirements as consumer_requirements
 from lite_opencode_consumer import read_json, safe
 from lite_opencode_workflow import next_action
@@ -66,7 +67,12 @@ def requirements(mission):
             for task in policy['tasks']]
 
 
-def proposal(repository=None, task=None):
+def proposal(repository=None, task=None, scope=None, requirement=None):
+    if scope is not None or requirement is not None:
+        if repository is None or scope is None or requirement is None or task is not None:
+            raise ValueError('invalid_policy_request')
+        with progress_lock():
+            return local.propose(repository, scope, requirement)
     if repository is not None or task is not None:
         if repository is None or task is None or '--' in repository or '--' in task:
             raise ValueError('repository_and_task_required')
@@ -212,6 +218,12 @@ def telemetry(mission):
 
 
 def prepare_escalation(mission):
+    if mission.startswith('deny-') and '--' not in mission:
+        record = local.load(mission)
+        if record.get('status') != 'rejected':
+            raise ValueError('invalid_rejection_record')
+        return {'state': record, 'dispatch': False,
+                'required_authority': ['owner approval of repository policy or a narrower request']}
     state = status(mission)
     evidence = {}
     if state.get('candidate_sha256'):
@@ -225,19 +237,23 @@ def prepare_escalation(mission):
 
 
 ID_ARG = {'type': 'string', 'pattern': '^[A-Za-z0-9_-]{1,64}$', 'maxLength': 64}
+REQUIREMENT_ARG = {'type': 'string', 'minLength': 1, 'maxLength': 1500}
 TOOLS = {
     'status': ('Read verified state for a proposal ID, demo (V5 synthetic), or qualification (V4.1 Q4).',
                {'mission': ID_ARG}, status),
     'requirements': ('List admitted tasks by repository ID, read a proposal requirement by proposal ID, '
                      'or list repository IDs with mission "consumers". Also accepts demo and qualification.',
                      {'mission': ID_ARG}, requirements),
-    'propose': ('Preview an admitted task by repository and task IDs from requirements. Omit both only for demo.',
-                {'repository': ID_ARG, 'task': ID_ARG}, proposal),
+    'propose': ('Preview a legacy task by repository and task, or propose a local-policy task using '
+                'repository, approved scope ID, and concise requirement. If none matches, use '
+                'scope "outside-policy" and pass the returned rejection ID to prepare_escalation. '
+                'Omit all arguments only for demo.',
+                {'repository': ID_ARG, 'task': ID_ARG, 'scope': ID_ARG, 'requirement': REQUIREMENT_ARG}, proposal),
     'progress': ('Start or resume the bounded workflow using the exact ID returned by propose.',
                  {'proposal': ID_ARG}, progress),
     'telemetry': ('Read separate Gemma and completed OpenCode planning usage by proposal ID, demo or qualification.',
                   {'mission': ID_ARG}, telemetry),
-    'prepare_escalation': ('Prepare local escalation metadata; never dispatch.',
+    'prepare_escalation': ('Prepare local escalation metadata for a mission or proposal rejection ID; never dispatch.',
                            {'mission': ID_ARG}, prepare_escalation),
 }
 
@@ -257,7 +273,9 @@ def reply(method, params):
     name = params['name']
     if (not isinstance(args, dict) or not args.keys() <= schema.keys()
             or (name != 'propose' and args.keys() != schema.keys())
-            or any(not isinstance(value, str) or not IDENTIFIER.fullmatch(value) for value in args.values())):
+            or any(not isinstance(value, str) or
+                   (not 1 <= len(value.strip()) <= 1500 if key == 'requirement'
+                    else not IDENTIFIER.fullmatch(value)) for key, value in args.items())):
         raise ValueError('invalid_tool_arguments')
     return {'content': [{'type': 'text', 'text': json.dumps(operation(**args))}]}
 

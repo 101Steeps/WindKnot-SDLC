@@ -45,6 +45,71 @@ class ConsumerRouting(unittest.TestCase):
             self.enterContext(patch.object(consumer, name, path))
         self.enterContext(patch.object(consumer, 'WORK', self.directory / 'work'))
         self.enterContext(patch.object(lite, 'STORE', self.directory / 'receipts'))
+        self.enterContext(patch.object(mcp.local, 'POLICIES', self.directory / 'owner-policy.json'))
+        self.enterContext(patch.object(mcp.local, 'PROPOSALS', self.directory / 'local-proposals'))
+        self.enterContext(patch.object(mcp, 'WORK', self.directory / 'progress'))
+
+    def register_policy(self):
+        spec = consumer.catalog()['one']['fix'].copy()
+        del spec['inputs']
+        spec.update(context=[], attempts_per_task=1, selector='literal_unittest')
+        policy = {'version': 1, 'repositories': {'one': {
+            'approval': 'test-owner', 'scopes': {'value-scope': spec}}}}
+        mcp.local.POLICIES.write_bytes(consumer.encode(policy))
+        return policy
+
+    def local_preview(self):
+        return call('propose', repository='one', scope='value-scope',
+                    requirement='Change value to 11')
+
+    def test_local_policy_creates_repeatable_admission_without_dispatch(self):
+        self.register_policy()
+        self.assertEqual(call('requirements', mission='one')['scopes'][0]['id'], 'value-scope')
+        with patch.object(lite, 'run') as run:
+            preview = self.local_preview()
+            self.assertEqual(preview, self.local_preview())
+            self.assertEqual(preview['attempts_per_task'], 1)
+            self.assertEqual(preview['requirement'], 'Change value to 11')
+            self.assertTrue(preview['preview_only'])
+            self.assertEqual(call('status', mission=preview['id'])['status'], 'not_started')
+        run.assert_not_called()
+
+    def test_unapproved_scope_returns_escalation_without_receipts(self):
+        self.register_policy()
+        denial = call('propose', repository='one', scope='outside-policy', requirement='Other work')
+        self.assertEqual(denial['status'], 'rejected')
+        escalation = call('prepare_escalation', mission=denial['id'])
+        self.assertEqual(escalation['state']['reason'], 'scope_not_approved')
+        self.assertFalse(escalation['dispatch'])
+        self.assertFalse(lite.STORE.exists())
+
+    def test_admission_rejects_model_controls_and_trusted_scope_overlap(self):
+        self.register_policy()
+        for field, value in [('command', 'git'), ('sha256', 'a' * 64), ('checks', []),
+                             ('attempts_per_task', 50), ('evaluator', 'other')]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'invalid_tool_arguments'):
+                call('propose', repository='one', scope='value-scope', requirement='Fix value',
+                     **{field: value})
+        with patch.object(lite, 'ROOT', self.directory):
+            self.assertEqual(self.local_preview()['reason'], 'trusted_engine_overlaps_target')
+        task = consumer.ConsumerTask(self.local_preview()['id'])
+        contract = task.policy('implementation', None)
+        self.assertEqual(set(contract['tasks'][0]['allowed_edits']), {'module.py'})
+        self.assertEqual(set(contract['inputs']), {'module.py', 'tests/test_value.py'})
+
+    def test_local_policy_input_and_policy_drift_refuse_progress(self):
+        policy = self.register_policy()
+        first = self.local_preview()['id']
+        (self.directory / 'one/module.py').write_bytes(b'def value():\n    return 9\n')
+        with patch.dict('os.environ', {'LITE_CONSUMER_ENABLED': '1'}), patch.object(lite, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'stale_proposal'):
+                call('progress', proposal=first)
+            second = self.local_preview()['id']
+            policy['repositories']['one']['approval'] = 'replacement'
+            mcp.local.POLICIES.write_bytes(consumer.encode(policy))
+            with self.assertRaisesRegex(ValueError, 'stale_proposal'):
+                call('progress', proposal=second)
+        run.assert_not_called()
 
     def test_discovery_preview_and_inspection_isolated_by_repository(self):
         self.assertEqual(call('requirements', mission='consumers')['repositories'], ['one', 'two'])
