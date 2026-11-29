@@ -3,14 +3,17 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 import lite_mission as lite
+import lite_opencode_github as github
+import lite_opencode_policy as local
 from lite_opencode_consumer import ConsumerTask, requirements as consumer_requirements
 from lite_opencode_consumer import read_json, safe
 from lite_opencode_workflow import next_action
-from lite_profiles import IDENTIFIER, compact, read_execution, record_execution, register_evidence
+from lite_profiles import compact, read_execution, record_execution, register_evidence
 
 
 WORK = lite.ROOT / '.local/v5-opencode'
@@ -54,6 +57,8 @@ def status(mission):
 
 
 def requirements(mission):
+    if github.PROPOSAL_ID.fullmatch(mission):
+        return ConsumerTask(mission).preview()
     if mission not in ('demo', 'qualification'):
         return consumer_requirements(mission)
     if mission == 'demo':
@@ -66,7 +71,27 @@ def requirements(mission):
             for task in policy['tasks']]
 
 
-def proposal(repository=None, task=None):
+def proposal(repository=None, task=None, scope=None, requirement=None, issue_url=None, intent=None):
+    if issue_url is not None or intent is not None:
+        if issue_url is None or any(arg is not None for arg in (repository, task, scope, requirement)):
+            raise ValueError('invalid_github_issue_request')
+        with progress_lock():
+            issue, admitted = github.resolve(issue_url)
+            if isinstance(admitted, dict):
+                return {'issue': issue, **admitted}
+            preview = admitted.preview()
+            if intent == 'implement':
+                require_consumer_progress()
+                state = admitted.progress()
+                preview['preview_only'] = False
+            else:
+                state = admitted.status()
+            return {'issue': issue, **preview, 'scope': admitted.task, 'mission': state}
+    if scope is not None or requirement is not None:
+        if repository is None or scope is None or requirement is None or task is not None:
+            raise ValueError('invalid_policy_request')
+        with progress_lock():
+            return local.propose(repository, scope, requirement)
     if repository is not None or task is not None:
         if repository is None or task is None or '--' in repository or '--' in task:
             raise ValueError('repository_and_task_required')
@@ -158,12 +183,16 @@ def progress_lock():
         lock.unlink()
 
 
+def require_consumer_progress():
+    if os.environ.get('LITE_CONSUMER_ENABLED') != '1':
+        raise ValueError('consumer_progress_not_enabled_by_launcher')
+
+
 def progress(proposal):
     if proposal != PROPOSAL:
-        task = ConsumerTask(proposal)
-        if os.environ.get('LITE_CONSUMER_ENABLED') != '1':
-            raise ValueError('consumer_progress_not_enabled_by_launcher')
         with progress_lock():
+            task = ConsumerTask(proposal)
+            require_consumer_progress()
             return task.progress()
     if os.environ.get('LITE_SYNTHETIC_ENABLED') != '1':
         raise ValueError('synthetic_progress_not_enabled_by_launcher')
@@ -212,6 +241,15 @@ def telemetry(mission):
 
 
 def prepare_escalation(mission):
+    if mission.startswith('deny-') and '--' not in mission:
+        record = local.load(mission)
+        if record.get('status') != 'rejected':
+            raise ValueError('invalid_rejection_record')
+        if 'issue' in record:
+            return {'state': record, 'dispatch': False,
+                    'required_authority': ['owner must review the issue and confirm one approved scope and its requirements']}
+        return {'state': record, 'dispatch': False,
+                'required_authority': ['owner approval of repository policy or a narrower request']}
     state = status(mission)
     evidence = {}
     if state.get('candidate_sha256'):
@@ -225,19 +263,30 @@ def prepare_escalation(mission):
 
 
 ID_ARG = {'type': 'string', 'pattern': '^[A-Za-z0-9_-]{1,64}$', 'maxLength': 64}
+REQUIREMENT_ARG = {'type': 'string', 'minLength': 1, 'maxLength': 1500}
+ISSUE_URL_ARG = {'type': 'string', 'maxLength': 192, 'description': 'Exact https://github.com/OWNER/REPO/issues/NUMBER URL'}
+INTENT_ARG = {'type': 'string', 'enum': ['preview', 'implement'],
+              'description': 'Use implement for an explicit user request to implement or continue. Otherwise preview.'}
 TOOLS = {
     'status': ('Read verified state for a proposal ID, demo (V5 synthetic), or qualification (V4.1 Q4).',
                {'mission': ID_ARG}, status),
     'requirements': ('List admitted tasks by repository ID, read a proposal requirement by proposal ID, '
                      'or list repository IDs with mission "consumers". Also accepts demo and qualification.',
                      {'mission': ID_ARG}, requirements),
-    'propose': ('Preview an admitted task by repository and task IDs from requirements. Omit both only for demo.',
-                {'repository': ID_ARG, 'task': ID_ARG}, proposal),
+    'propose': ('For a GitHub issue URL, pass only issue_url and intent. This resolves the approved scope and '
+                'proposal, and implement starts or resumes admitted work in the same call. Default is preview. '
+                'A GitHub issue number is never a task ID. '
+                'Without a URL, preview a legacy task by repository and task, or propose a local-policy task using '
+                'repository, approved scope ID, and concise requirement. If none matches, use '
+                'scope "outside-policy" and pass the returned rejection ID to prepare_escalation. '
+                'Omit all arguments only for demo.',
+                {'issue_url': ISSUE_URL_ARG, 'intent': INTENT_ARG, 'repository': ID_ARG, 'task': ID_ARG,
+                 'scope': ID_ARG, 'requirement': REQUIREMENT_ARG}, proposal),
     'progress': ('Start or resume the bounded workflow using the exact ID returned by propose.',
                  {'proposal': ID_ARG}, progress),
     'telemetry': ('Read separate Gemma and completed OpenCode planning usage by proposal ID, demo or qualification.',
                   {'mission': ID_ARG}, telemetry),
-    'prepare_escalation': ('Prepare local escalation metadata; never dispatch.',
+    'prepare_escalation': ('Prepare local escalation metadata for a mission or proposal rejection ID; never dispatch.',
                            {'mission': ID_ARG}, prepare_escalation),
 }
 
@@ -257,9 +306,19 @@ def reply(method, params):
     name = params['name']
     if (not isinstance(args, dict) or not args.keys() <= schema.keys()
             or (name != 'propose' and args.keys() != schema.keys())
-            or any(not isinstance(value, str) or not IDENTIFIER.fullmatch(value) for value in args.values())):
+             or any(not valid_argument(schema[key], value) for key, value in args.items())):
         raise ValueError('invalid_tool_arguments')
     return {'content': [{'type': 'text', 'text': json.dumps(operation(**args))}]}
+
+
+def valid_argument(spec, value):
+    if not isinstance(value, str):
+        return False
+    if 'enum' in spec:
+        return value in spec['enum']
+    if len(value) > spec['maxLength'] or len(value.strip()) < spec.get('minLength', 1):
+        return False
+    return 'pattern' not in spec or re.fullmatch(spec['pattern'], value) is not None
 
 
 def serve():

@@ -238,6 +238,12 @@ def validate_tasks(policy):
             if field in task:
                 core.scan('contract.json', json.dumps(task[field], ensure_ascii=False).encode())
         scopes = task['allowed_edits']
+        if 'prompt_context' in task:
+            require(task['prompt_context'] == 'approved_edits' and task['route'] == 'local_model'
+                    and task['profile'] in {'bounded_functional', 'test_only'}
+                    and all(scope['operation'] == 'create' or
+                            (scope['role'] == 'production' and scope.get('symbols'))
+                            for scope in scopes.values()), 'invalid_prompt_context')
         require(1 <= len(scopes) <= 8 and set(scopes) <= set(policy['inputs']))
         for name, scope in scopes.items():
             entry = policy['inputs'][name]
@@ -393,8 +399,31 @@ def verify_bound(out, policy, receipt, seen=None):
     return files
 
 
+def edit_context(task, files):
+    context = {}
+    for path, scope in task['allowed_edits'].items():
+        if scope['operation'] == 'create':
+            continue
+        source, tree = checked_source(path, files[path])
+        lines = source.splitlines(keepends=True)
+        functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and node.name in scope['symbols']]
+        require(len(functions) == len(scope['symbols']) and
+                {node.name for node in functions} == set(scope['symbols']) and
+                all(not node.decorator_list for node in functions), 'symbol_scope')
+        imports = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
+        context[path] = {
+            'module_imports': [ast.get_source_segment(source, node) for node in imports],
+            'exact_function_text': [''.join(lines[node.lineno - 1:node.end_lineno]) for node in functions],
+        }
+    return context
+
+
 def task_prompt(task, files, feedback):
-    context = {p: data.decode().replace('\r\n', '\n') for p, data in files.items() if data is not None}
+    if task.get('prompt_context') == 'approved_edits':
+        context = edit_context(task, files)
+    else:
+        context = {p: data.decode().replace('\r\n', '\n') for p, data in files.items() if data is not None}
     specification = {key: task[key] for key in ('id', 'profile', 'stage', 'requirement', 'invariants', 'failure')
                      if key in task}
     specification['allowed_imports'] = task.get('allowed_imports', [])

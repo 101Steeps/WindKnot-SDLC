@@ -7,6 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import lite_mission as lite
+import lite_opencode_policy as local
 from lite_opencode_workflow import next_action
 from lite_profiles import (IDENTIFIER, compact, link, read_execution, read_inputs,
                            record_execution, register_evidence, require, snapshot)
@@ -17,6 +18,7 @@ ADMISSIONS = lite.ROOT / 'config/lite/opencode/consumers.json'
 ROOTS = lite.ROOT / '.local/lite-input/opencode-consumers.json'
 DRIVER = lite.ROOT / 'fixtures/lite-qualification/check_consumer.py'
 IMAGE = 'sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34'
+GIT_IMAGE = 'sha256:acb7243cabea678dc927ec9020c633d3d82b37b86b1bbcd49dd3f95f6b77ba89'
 PHASES = ('implementation', 'tests', 'repair')
 
 
@@ -46,8 +48,15 @@ def catalog():
 
 def requirements(mission):
     admissions = catalog()
+    approved = local.policies()
     if mission == 'consumers':
-        return {'repositories': list(admissions)}
+        return {'repositories': [*admissions, *(key for key in approved if key not in admissions)]}
+    if mission in approved:
+        policy = approved[mission]
+        return {'repository': mission, 'approval': policy['approval'], 'scopes': [
+            {'id': key, **{field: spec[field] for field in
+                           ('source', 'symbol', 'test', 'requirement', 'selector', 'attempts_per_task')}}
+            for key, spec in policy['scopes'].items()]}
     repository, _, task = mission.partition('--')
     require(repository in admissions, 'unknown_repository')
     admitted = admissions[repository]
@@ -59,6 +68,36 @@ def requirements(mission):
 
 class ConsumerTask:
     def __init__(self, proposal):
+        self.local_policy = '--' not in proposal and proposal.startswith('local-')
+        self.image = IMAGE
+        self.git_selector = False
+        if self.local_policy:
+            record, spec = local.admission(proposal)
+            self.proposal, self.repository, self.task = proposal, record['repository'], record['scope']
+            self.root = Path(record['root'])
+            self.directory = safe(WORK / proposal)
+            self.spec = {**spec, 'inputs': record['inputs']}
+            self.image = record['image']
+            self.git_selector = spec['selector'] == local.GIT_SELECTOR
+            driver = lite.ROOT / 'scripts' / (
+                'lite_git_acceptance.py' if self.git_selector else 'lite_literal_acceptance.py')
+            self.driver = safe(driver).read_bytes()
+            require(lite.sha(self.driver) == record['evaluator_sha256'], 'stale_proposal')
+            if self.git_selector:
+                self.spec['module'] = '_check_consumer'
+                self.git_dependency = safe(lite.ROOT / local.GIT_DEPENDENCY).read_bytes()
+                require(lite.sha(self.git_dependency) == record['dependency_sha256'], 'stale_proposal')
+                self.selector = {'module': '_check_consumer', 'symbol': 'probe', 'test': spec['test'],
+                                 'regression': {'args': ['true'], 'expected': '6e65770a',
+                                                'message': 'git_patch_expected_byte_mismatch'},
+                                 'compatibility': ['false', 'input']}
+            else:
+                self.literal_dependency = safe(DRIVER).read_bytes()
+                require(lite.sha(self.literal_dependency) == record['dependency_sha256'], 'stale_proposal')
+                self.selector = {key: spec[key] for key in
+                                 ('import_root', 'module', 'symbol', 'test', 'regression', 'compatibility')}
+            self.binding = lite.sha(encode({'admission': record, 'image': self.image}))
+            return
         repository, separator, task = proposal.partition('--')
         require(separator and IDENTIFIER.fullmatch(proposal + '-repair')
                 and '--' not in task, 'invalid_proposal_id')
@@ -101,9 +140,14 @@ class ConsumerTask:
             task['allowed_imports'] = ['unittest', self.spec['module']]
         else:
             scope['symbols'] = [self.spec['symbol']]
+        if self.git_selector:
+            # The full file remains in the verified input inventory and snapshot.
+            task['prompt_context'] = 'approved_edits'
         result = {'schema_version': 2, 'mission_id': self.proposal, 'change_id': self.task,
-                  'consumer_root': str(self.root), 'local_inference': True, 'inputs': inputs,
-                  'admission_sha256': self.binding, 'tasks': [task]}
+                   'consumer_root': str(self.root), 'local_inference': True, 'inputs': inputs,
+                   'admission_sha256': self.binding, 'tasks': [task]}
+        if self.local_policy:
+            result['attempts_per_task'] = self.spec['attempts_per_task']
         if parent:
             result['parent'] = {key: parent[key] for key in ('run_id', 'candidate_sha256')}
         if phase == 'repair':
@@ -150,10 +194,17 @@ class ConsumerTask:
 
     def preview(self):
         read_inputs(self.policy('implementation', None))
-        return {'id': self.proposal, 'repository': self.repository, 'requirement': self.spec['requirement'],
+        preview = {'id': self.proposal, 'repository': self.repository, 'requirement': self.spec['requirement'],
                 'production_scope': self.spec['source'] + ':' + self.spec['symbol'], 'test_scope': self.spec['test'],
                 'checks': ['generated regression fails on baseline for the expected assertion',
                            'generated regression and trusted compatibility checks pass in offline Docker']}
+        if self.local_policy:
+            preview.update(preview_only=True, selector=self.spec['selector'],
+                           attempts_per_task=self.spec['attempts_per_task'])
+        if self.git_selector:
+            preview['checks'].extend(['trusted exact-byte matrix: true, false, input',
+                                      'controlled Windows verification and full hosted CI remain separate'])
+        return preview
 
     def start(self, phase, parent):
         policy = self.policy(phase, parent)
@@ -178,18 +229,29 @@ class ConsumerTask:
         vet_regression(files[self.spec['test']], self.selector)
         if red:
             files.update({path: data for path, data in base.items() if data is not None})
-        files.update({'_check_consumer.py': self.driver, '_selector.json': encode(self.selector)})
+        files['_check_consumer.py'] = self.driver
+        if self.git_selector:
+            files[local.GIT_DEPENDENCY] = self.git_dependency
+        else:
+            files['_selector.json'] = encode(self.selector)
+            if self.local_policy:
+                files['_lite_legacy_checks.py'] = self.literal_dependency
         binding = {'selector_id': self.run_id(name), 'run_id': receipt['run_id'],
                    'candidate_sha256': receipt['candidate_sha256'],
                    'candidate_inventory': receipt['candidate_inventory'],
                    'snapshot_inventory': {path: lite.sha(data) for path, data in files.items()},
-                   'driver_sha256': lite.sha(self.driver), 'image': IMAGE}
+                   'driver_sha256': lite.sha(self.driver), 'image': self.image}
         if not proof_path.exists():
             require(record, 'offline_evidence_missing')
             with TemporaryDirectory(dir=self.directory) as temporary:
                 target = Path(temporary) / 'snapshot'
                 snapshot(target, files)
-                outcome, stdout, stderr = offline(target, 'red' if red else 'check')
+                mode = 'red' if red else 'check'
+                if self.local_policy:
+                    args = (self.spec['test'],) if self.git_selector else ()
+                    outcome, stdout, stderr = offline(target, mode, self.image, *args, isolated=True)
+                else:
+                    outcome, stdout, stderr = offline(target, mode)
             # An interrupted evaluation leaves its logs, and can be rerun without
             # dispatching a model. Keep any earlier logs under their content hash.
             save_log(self.directory, name, 'stdout', stdout)
@@ -224,6 +286,8 @@ class ConsumerTask:
     def progress(self):
         self.directory.mkdir(parents=True, exist_ok=True)
         for _ in range(6):
+            if self.local_policy:
+                local.admission(self.proposal)
             phase, receipt = self.current()
             action = next_action(phase, receipt['status'] if receipt else None,
                                  receipt['execution'] if receipt else None)
@@ -265,28 +329,31 @@ def vet_regression(data, selector):
     require(isinstance(test, ast.FunctionDef) and test.name.startswith('test_'), 'regression_not_admitted')
     regression = selector['regression']
     args = ', '.join(repr(arg) for arg in regression['args'])
+    message = ', ' + repr(regression['message']) if 'message' in regression else ''
     expected = ast.parse(f"def {test.name}(self):\n"
-                         f"    self.assertEqual({selector['symbol']}({args}), {regression['expected']!r})").body[0]
+                         f"    self.assertEqual({selector['symbol']}({args}), {regression['expected']!r}{message})").body[0]
     require(not test.decorator_list and ast.dump(test.args) == ast.dump(expected.args)
             and test.returns is None and len(test.body) == 1
             and ast.dump(test.body[0]) == ast.dump(expected.body[0]), 'regression_not_admitted')
 
 
-def offline(snapshot_path, mode):
+def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False):
     def docker(*args, check=True):
         return subprocess.run(['docker', *args], capture_output=True, check=check, timeout=60)
 
+    interpreter = 'python3' if image == GIT_IMAGE else 'python'
+    flags = ('-I', '-B') if isolated else ('-B',)
     container = docker('create', '--pull', 'never', '--network', 'none', '--cap-drop', 'ALL',
                        '--security-opt', 'no-new-privileges', '--pids-limit', '128', '--memory', '512m',
                        '--log-driver', 'json-file', '--log-opt', 'max-size=64k', '--log-opt', 'max-file=1',
-                       '--user', '65534:65534', '--workdir', '/work', IMAGE, 'timeout', '-k', '5s', '30s',
-                       'python', '-B', '/work/_check_consumer.py', mode).stdout.decode('ascii').strip()
+                       '--user', '65534:65534', '--workdir', '/work', image, 'timeout', '-k', '5s', '30s',
+                       interpreter, *flags, '/work/_check_consumer.py', mode, *selector_args).stdout.decode('ascii').strip()
     require(re.fullmatch(r'[a-f0-9]{64}', container), 'offline_container_creation_failed')
     try:
         isolation = docker('inspect', '--format',
                            '{{.Image}} {{.HostConfig.NetworkMode}} {{len .Mounts}} {{.Config.User}}',
                            container).stdout.decode('ascii').strip()
-        require(isolation == f'{IMAGE} none 0 65534:65534', 'offline_isolation_verification_failed')
+        require(isolation == f'{image} none 0 65534:65534', 'offline_isolation_verification_failed')
         docker('cp', str(snapshot_path) + '/.', container + ':/work/')
         docker('start', container)
         outcome = int(docker('wait', container).stdout)
