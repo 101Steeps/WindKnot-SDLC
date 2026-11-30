@@ -1,11 +1,14 @@
 [CmdletBinding()]
 param(
-    [string]$Source = (Split-Path -Parent $PSScriptRoot),
+    [string]$Source,
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'WindKnot'),
     [switch]$NoUserPath
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($Source)) {
+    $Source = Split-Path -Parent $PSScriptRoot
+}
 $sourceRoot = (Resolve-Path -LiteralPath $Source).ProviderPath
 $git = (Get-Command git -CommandType Application | Select-Object -First 1).Source
 $insideSource = & $git -C $sourceRoot rev-parse --is-inside-work-tree 2>$null
