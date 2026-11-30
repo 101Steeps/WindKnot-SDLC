@@ -13,7 +13,7 @@ The current backend exposes six tools. The adapter requires that exact catalogue
 3. Run `windknot doctor --candidate COMMIT` for a clean local commit that includes the startup observation in the backend. Success prints the candidate identity, OpenCode version and active model, and confirms the MCP connection. A clean and separately approved snapshot can also be checked with `windknot doctor`.
 4. Run `windknot candidate COMMIT` to attach the interactive CLI to a verified candidate. Candidate diagnostics and sessions have isolated state. Stable promotion still requires the authoritative qualification integration and explicit owner action.
 
-The doctor command starts and closes its own server. It preserves the existing OpenCode service, other sessions and the Ollama process. No source text, paths, credentials or issue bodies belong in shareable evidence. Retain only the observed version, approved agent/model/provider, catalogue and blocker codes.
+The doctor command starts and closes its own server. A Windows job owns the processes the adapter starts so they release the private workspace on exit. The existing OpenCode service, other sessions and the Ollama process stay available. Retain only the observed version, approved agent/model/provider, catalogue and blocker codes in shareable evidence.
 
 ## Run the opt-in live regression
 

@@ -1,6 +1,8 @@
 """Owner-pinned WindKnot startup adapter for OpenCode 2.4.2 on Windows."""
 import base64
 from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
 import http.client
 from pathlib import Path
 import secrets
@@ -75,6 +77,56 @@ def profile(request):
     return config
 
 
+class BasicJobLimits(ctypes.Structure):
+    _fields_ = [('per_process', ctypes.c_longlong), ('per_job', ctypes.c_longlong),
+                ('flags', wintypes.DWORD), ('min_working_set', ctypes.c_size_t),
+                ('max_working_set', ctypes.c_size_t), ('active_processes', wintypes.DWORD),
+                ('affinity', ctypes.c_size_t), ('priority', wintypes.DWORD),
+                ('scheduling', wintypes.DWORD)]
+
+
+class ExtendedJobLimits(ctypes.Structure):
+    _fields_ = [('basic', BasicJobLimits), ('io', ctypes.c_ulonglong * 6),
+                ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
+                ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t)]
+
+
+class WindowsJob:
+    """Own the verifier's server and its child processes for the lifetime of the handle."""
+    def __init__(self):
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                   wintypes.LPVOID, wintypes.DWORD]
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel = kernel
+        self.handle = kernel.CreateJobObjectW(None, None)
+        limits = ExtendedJobLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self.handle or not kernel.SetInformationJobObject(
+                self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            self.close()
+            raise Blocked('opencode_private_process_isolation_unavailable')
+
+    def assign(self, pid):
+        process = self.kernel.OpenProcess(0x101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        try:
+            if not process or not self.kernel.AssignProcessToJobObject(self.handle, process):
+                raise Blocked('opencode_private_process_isolation_unavailable')
+        finally:
+            if process:
+                self.kernel.CloseHandle(process)
+
+    def close(self):
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
 class Server:
     def __init__(self, workspace, request, environment):
         self.workspace = workspace
@@ -85,10 +137,21 @@ class Server:
             listener.bind(('127.0.0.1', 0))
             self.port = listener.getsockname()[1]
         self.url = f'http://127.0.0.1:{self.port}'
-        self.process = subprocess.Popen(
-            [self.cli, 'serve', '--hostname', '127.0.0.1', '--port', str(self.port)],
-            cwd=workspace, env={**environment, 'OPENCODE_SERVER_PASSWORD': self.password},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.job = WindowsJob()
+        try:
+            self.process = subprocess.Popen(
+                [self.cli, 'serve', '--hostname', '127.0.0.1', '--port', str(self.port)],
+                cwd=workspace, env={**environment, 'OPENCODE_SERVER_PASSWORD': self.password},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.job.assign(self.process.pid)
+            except Blocked:
+                self.process.terminate()
+                self.process.wait(timeout=5)
+                raise
+        except BaseException:
+            self.job.close()
+            raise
 
     def call(self, method, path, *, authenticated=True, timeout=5):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
@@ -155,16 +218,25 @@ class Server:
         raise Blocked('opencode_lite_registration_timed_out')
 
     def run(self):
-        return subprocess.run([self.cli, '--server', self.url, str(self.workspace)],
-                              cwd=self.workspace, env={**self.env, 'OPENCODE_PASSWORD': self.password}).returncode
+        client = subprocess.Popen([self.cli, '--server', self.url, str(self.workspace)],
+                                  cwd=self.workspace,
+                                  env={**self.env, 'OPENCODE_PASSWORD': self.password})
+        try:
+            self.job.assign(client.pid)
+        except Blocked:
+            client.terminate()
+            client.wait(timeout=5)
+            raise
+        return client.wait()
 
     def close(self):
-        if self.process.poll() is None:
-            try:
+        try:
+            if self.process.poll() is None:
                 self.call('POST', MCP_API + '/disconnect', timeout=3)
-            except (OSError, http.client.HTTPException, Blocked):
-                pass
-            self.process.terminate()
+        except (OSError, http.client.HTTPException, Blocked):
+            pass
+        finally:
+            self.job.close()
             self.process.wait(timeout=5)
 
 
