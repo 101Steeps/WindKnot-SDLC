@@ -273,6 +273,12 @@ class ConsumerRouting(unittest.TestCase):
             self.assertEqual(previous['next_cursor'], f'{revision}:{current["offset"]}')
         self.assertEqual(state['requirement_sha256'], lite.sha(b'Change value to 11'))
         self.assertFalse(mcp.local.PROPOSALS.exists())
+        with redirect_stderr(StringIO()), patch.object(
+                mcp.github, 'read_issue', return_value={**issue, 'body': 'Changed public text'}):
+            latest = call('discover', operation='complete', issue_url=url)
+            self.assertNotEqual(latest['revision'], revision)
+            self.assertEqual(call('discover', operation='replay', issue_url=url,
+                                  cursor=revision + ':1'), pages[0])
 
     def test_discovery_rejects_unadmitted_repositories_and_out_of_scope_paths(self):
         self.github_registry()

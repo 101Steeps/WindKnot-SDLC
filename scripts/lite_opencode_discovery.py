@@ -138,16 +138,21 @@ def retained(url, scope, cursor):
     canonical, repository, number, policy = issue_route(url)
     directory = evidence_directory(canonical)
     current = safe(directory / 'current.json')
-    require(current.is_file(), 'discovery_evidence_unavailable')
-    revision = read_json(current)['revision']
+    if cursor is None:
+        require(current.is_file(), 'discovery_evidence_unavailable')
+        revision = read_json(current)['revision']
+    else:
+        revision, _, ordinal = cursor.partition(':')
     require(re.fullmatch('[0-9a-f]{24}', revision), 'discovery_evidence_changed')
-    record = read_json(safe(directory / (revision + '.json')))
+    path = safe(directory / (revision + '.json'))
+    require(path.is_file(), 'discovery_evidence_unavailable')
+    record = read_json(path)
     policy_sha = lite.sha(serialized(policy).encode('ascii'))
     require(record['owner'] == [canonical, policy_sha] and record['revision'] == revision,
             'discovery_evidence_policy_changed')
+    check_retained(record, repository, number)
     if cursor is not None:
-        claimed, _, ordinal = cursor.partition(':')
-        require(claimed == revision and re.fullmatch('[1-9][0-9]{0,5}', ordinal)
+        require(re.fullmatch('[1-9][0-9]{0,5}', ordinal)
                 and int(ordinal) <= len(record['pages']), 'discovery_replay_page_unavailable')
         return record['pages'][int(ordinal) - 1]['page']
     result = {'issue_url': canonical, 'repository': repository, 'number': number, 'revision': revision,
@@ -159,6 +164,33 @@ def retained(url, scope, cursor):
         result.update(scope=scope, requirement_sha256=lite.sha(spec['requirement'].encode('utf-8')),
                       test_requirement_sha256=lite.sha(spec['test_requirement'].encode('utf-8')))
     return result
+
+
+def check_retained(record, repository, number):
+    pages = record['pages']
+    require(0 < len(pages) <= 192, 'discovery_evidence_changed')
+    revision = record['revision']
+    fields = ('repository', 'number', 'state', 'content_trust', 'title_length', 'body_status')
+    header = {key: pages[0]['page'][key] for key in fields}
+    require(header['repository'] == repository and header['number'] == number,
+            'discovery_evidence_changed')
+    offset = 0
+    cursor = None
+    text = []
+    for index, item in enumerate(pages):
+        stored = item['page']
+        require((index == 0 or cursor is not None) and item['cursor'] == cursor
+                and stored['offset'] == offset and {key: stored[key] for key in fields} == header
+                and len(serialized(stored)) <= RESPONSE_BYTES, 'discovery_evidence_changed')
+        text.append(stored['text'])
+        offset += len(stored['text'])
+        cursor = stored['next_cursor']
+        require(cursor is None or cursor == f'{revision}:{offset}', 'discovery_evidence_changed')
+    require(cursor == record['next_cursor'] and record['complete'] == (cursor is None),
+            'discovery_evidence_changed')
+    if record['complete']:
+        require(revision == revision_for(header, ''.join(text), record['owner']),
+                'discovery_evidence_changed')
 
 
 def permitted_paths(spec):
