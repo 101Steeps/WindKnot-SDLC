@@ -292,6 +292,8 @@ class Runtime:
             with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 connection = operation(request)
                 session = connection.__enter__()
+        except Blocked:
+            raise
         except Exception:
             raise Blocked('opencode_mcp_preflight_failed') from None
         try:

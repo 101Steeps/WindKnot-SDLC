@@ -196,14 +196,10 @@ class ConsumerTask:
         read_inputs(self.policy('implementation', None))
         preview = {'id': self.proposal, 'repository': self.repository, 'requirement': self.spec['requirement'],
                 'production_scope': self.spec['source'] + ':' + self.spec['symbol'], 'test_scope': self.spec['test'],
-                'checks': ['generated regression fails on baseline for the expected assertion',
-                           'generated regression and trusted compatibility checks pass in offline Docker']}
+                'checks': local.verification_checks(local.GIT_SELECTOR if self.git_selector else None)}
         if self.local_policy:
             preview.update(preview_only=True, selector=self.spec['selector'],
                            attempts_per_task=self.spec['attempts_per_task'])
-        if self.git_selector:
-            preview['checks'].extend(['trusted exact-byte matrix: true, false, input',
-                                      'controlled Windows verification and full hosted CI remain separate'])
         return preview
 
     def start(self, phase, parent):

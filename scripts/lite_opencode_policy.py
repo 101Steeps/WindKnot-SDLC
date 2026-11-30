@@ -13,6 +13,15 @@ LITERAL_SELECTOR = 'literal_unittest'
 GIT_DEPENDENCY = 'scripts/pragmatic_admission.py'
 
 
+def verification_checks(selector):
+    checks = ['generated regression fails on baseline for the expected assertion',
+              'generated regression and trusted compatibility checks pass in offline Docker']
+    if selector == GIT_SELECTOR:
+        checks.extend(['trusted exact-byte matrix: true, false, input',
+                       'controlled Windows verification and full hosted CI remain separate'])
+    return checks
+
+
 def policies():
     from lite_opencode_consumer import read_json, safe
     if not safe(POLICIES).is_file():
@@ -23,14 +32,32 @@ def policies():
     return document['repositories']
 
 
-def context(repository, scope):
-    from lite_opencode_consumer import GIT_IMAGE, IMAGE, ROOTS, encode, read_json, safe
+def repository_policy(repository):
     approved = policies()
     require(repository in approved, 'unknown_repository')
     policy = approved[repository]
     require(isinstance(policy, dict) and policy.keys() == {'approval', 'scopes'}
             and isinstance(policy['approval'], str) and IDENTIFIER.fullmatch(policy['approval'])
             and isinstance(policy['scopes'], dict), 'invalid_repository_policy')
+    return policy
+
+
+def repository_root(repository):
+    from lite_opencode_consumer import ROOTS, read_json, safe
+    require(safe(ROOTS).is_file(), 'repository_root_not_registered')
+    roots = read_json(ROOTS)
+    require(isinstance(roots, dict) and repository in roots, 'repository_root_not_registered')
+    path = Path(roots[repository])
+    require(path.is_absolute(), 'repository_root_not_absolute')
+    root = safe(path).resolve(strict=True)
+    engine = lite.ROOT.resolve()
+    require(not root.is_relative_to(engine) and not engine.is_relative_to(root),
+            'trusted_engine_overlaps_target')
+    require(root.is_dir(), 'repository_root_not_directory')
+    return root
+
+
+def scope_policy(policy, scope):
     require(scope in policy['scopes'], 'scope_not_approved')
     spec = policy['scopes'][scope]
     fields = {'source', 'symbol', 'test', 'context', 'selector', 'requirement',
@@ -53,8 +80,6 @@ def context(repository, scope):
         require((spec['source'], spec['symbol'], spec['context']) ==
                 ('scripts/lite_mission.py', 'git_check', []),
                 'unsupported_git_selector_scope')
-        evaluator = 'scripts/lite_git_acceptance.py'
-        image = GIT_IMAGE
     else:
         module = spec['module']
         require(module.isidentifier() and spec['symbol'].isidentifier()
@@ -67,16 +92,20 @@ def context(repository, scope):
                 'invalid_literal_selector')
         require(module not in {'_check_consumer', '_lite_legacy_checks', 'lite_regression'}
                 and module not in sys.stdlib_module_names, 'reserved_module_name')
-        evaluator = 'scripts/lite_literal_acceptance.py'
-        image = IMAGE
-    roots = read_json(ROOTS)
-    require(repository in roots, 'repository_root_not_registered')
-    path = Path(roots[repository])
-    require(path.is_absolute(), 'repository_root_not_absolute')
-    root = safe(path).resolve(strict=True)
+    return spec
+
+
+def context(repository, scope):
+    from lite_opencode_consumer import GIT_IMAGE, IMAGE, encode, safe
+    policy = repository_policy(repository)
+    spec = scope_policy(policy, scope)
+    selector = spec['selector']
+    if selector == GIT_SELECTOR:
+        evaluator, image = 'scripts/lite_git_acceptance.py', GIT_IMAGE
+    else:
+        evaluator, image = 'scripts/lite_literal_acceptance.py', IMAGE
+    root = repository_root(repository)
     engine = lite.ROOT.resolve()
-    require(not root.is_relative_to(engine) and not engine.is_relative_to(root),
-            'trusted_engine_overlaps_target')
     inputs = {}
     for name in (spec['source'], *spec['context']):
         source = scoped_path(root, name)
@@ -124,10 +153,14 @@ def rejected(repository, scope, reason, *, issue=None):
     return {'id': persist(key, record), **record, 'next_action': 'prepare_escalation'}
 
 
-def propose(repository, scope, requirement):
+def check_requirement(requirement):
     require(isinstance(requirement, str) and 0 < len(requirement.strip()) <= 1500,
              'invalid_requirement')
     lite.scan('request.txt', requirement.encode('utf-8'))
+
+
+def propose(repository, scope, requirement):
+    check_requirement(requirement)
     # A request selects a scope; it cannot replace owner-written behaviour or checks.
     admission = admit_scope(repository, scope)
     return admission if isinstance(admission, dict) else admission.preview()

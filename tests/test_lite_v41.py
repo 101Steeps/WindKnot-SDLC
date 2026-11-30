@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -78,6 +79,27 @@ class CandidateTests(unittest.TestCase):
         self.assertFalse((self.consumer / 'tests/test_bounds.py').exists())
         self.assertEqual({e['role'] for e in result['provenance'][0]['edits'].values()},
                          {'production', 'test'})
+
+    def test_dispatch_budgets_complete_prompt_and_uses_exact_excerpts(self):
+        receipt = {'calls': []}
+        source = OLD + b'# Unrelated filler\n' * 500
+        client = MockGemma(self.artifact(GOOD, TEST))
+        reserve = lite.OPTIONS['num_predict'] + bound.CHAT_TEMPLATE_RESERVE
+        with patch.object(client, 'generate', wraps=client.generate) as generate:
+            bound.dispatch(self.root, receipt, self.task, client,
+                           {'bounds.py': source}, time.monotonic(), 0, '')
+            prompt = generate.call_args.args[0]
+            self.assertLessEqual(len(prompt.encode()) + reserve, lite.OPTIONS['num_ctx'])
+            self.assertIn('return value or None', prompt)
+            self.assertNotIn('Unrelated filler', prompt)
+
+        source = b'def limit(value):\n    return "' + b'x' * lite.OPTIONS['num_ctx'] + b'"\n'
+        with patch.object(client, 'generate') as generate:
+            with self.assertRaisesRegex(ValueError, 'context_too_large'):
+                bound.dispatch(self.root, receipt, self.task, client,
+                               {'bounds.py': source}, time.monotonic(), 0, '')
+            generate.assert_not_called()
+        self.assertEqual(len(receipt['calls']), 1)
 
     def test_outside_symbol_and_signature_rejected(self):
         for n, edit in enumerate((

@@ -13,7 +13,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import windknot_runtime as wk
-from windknot_store import BACKEND, CONFIG, Blocked, atomic_json, digest, git
+from windknot_store import BACKEND, CONFIG, Blocked, atomic_json, digest, git, read_json
 
 
 class RuntimeTests(unittest.TestCase):
@@ -247,6 +247,15 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn((self.second + ' committed | verification pending').encode('ascii'),
                       result.stdout)
         self.assertIn(b'no_promoted_runtime_use_test_and_update', result.stderr)
+
+        default_install = self.base / 'default source smoke'
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive',
+                                 '-ExecutionPolicy', 'RemoteSigned', '-File',
+                                 environment['WK_TEST_INSTALLER'], '-InstallRoot', str(default_install),
+                                 '-NoUserPath'],
+                                cwd=self.base, env=environment, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(Path(read_json(default_install / 'install.json')['source']), SCRIPTS.parent)
 
 
 if __name__ == '__main__':

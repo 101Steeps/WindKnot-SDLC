@@ -10,7 +10,7 @@ The version 1 policy contains `repositories`, keyed by registry ID. Each reposit
 
 ## GitHub issues
 
-In a Lite session, say `Implement this issue: https://github.com/OWNER/REPO/issues/NUMBER`. A bare URL or an explicit preview displays the approved requirement, checks and current state. In the same conversation, “go on” can continue the last unambiguous issue. An implementation request starts or resumes the bounded workflow and reports the receipt; review and integration remain independent.
+In a Lite session, a bare GitHub issue URL requests read-only discovery. Say `Implement this issue: https://github.com/OWNER/REPO/issues/NUMBER` to start the existing proposal and admission flow. In the same conversation, “go on” can continue the last unambiguous issue. An admitted implementation reports the receipt. Review and integration remain independent.
 
 Create the **local-only** `.local/lite-input/opencode-github.json`. Its version is `1`; `repositories` maps lowercase `owner/repo` identities to `{"repository": "<local registry ID>", "issues": {...}}`. `issues` maps decimal issue numbers (as string keys) to `{"scopes": ["<approved scope ID>"], "requirements_sha256": "<64 lowercase hex digits>"}`. If an existing proposal is intended, add `"proposal": "<local proposal ID>"` to pin it. For each issue, review its public title and body against the existing owner-written development policy before recording the fingerprint. From the trusted engine root, calculate the fingerprint with:
 
@@ -20,13 +20,33 @@ python -B -c "import sys; sys.path.insert(0, 'scripts'); import lite_opencode_gi
 
 The registration maps the GitHub identity to the same local repository ID used by the root map and policy. The GitHub issue number is never a legacy task ID, policy scope, proposal ID, or rejection ID. The engine uses the approved scope to find or create the content-addressed proposal. Its local issue binding prevents silent replacement after input changes. Changes to the issue, a missing or invalid pin, and stale proposals require owner review; multiple scope choices result in a targeted rejection and no dispatch. Any decision to supersede a binding should preserve the previous mission and its evidence.
 
-Retrieval is an anonymous HTTPS GET to the fixed GitHub issue API; no redirects, comments, private credentials, proxy configuration, or GitHub writes are used. The engine fingerprints the returned title and description (including any acceptance criteria). It uses the trusted policy's requirement and checks for both orchestration and implementation; raw GitHub text is never passed to either model. Keep the registry and issue bindings local with the other admission state.
+Retrieval uses an anonymous HTTPS GET to the fixed GitHub issue API. The reader excludes redirects, comments, private credentials, proxy configuration, and GitHub writes. Proposal resolution fingerprints the open issue's title and description and uses the trusted policy's requirement and checks for engineering. Standalone discovery exposes scanned title and body excerpts as untrusted data to the local planner. Keep the registry and issue bindings local with the other admission state.
+
+## Read-only discovery
+
+`lite_discover` accepts an `operation` and the identifiers listed below. The owner policy and root map must both register the repository. Issue reads also require its exact GitHub identity to be registered. An issue's read eligibility is independent of the owner approval and fingerprint required to implement it.
+
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `issue` | `issue_url` | Issue state and paged title and body text, with explicit body availability. |
+| `scopes` | `repository` | Approved scope IDs. |
+| `scope` | `repository`, `scope` | Owner-written implementation requirement. |
+| `verification` | `repository`, `scope` | Owner-written test requirement, selector, attempts and verification steps. |
+| `tree` | `repository`, `scope` | Exact policy paths and their availability, including the planned regression test. |
+| `source` | `repository`, `scope`, `path`, optional `line` as a decimal string | The approved symbol or an explicit read-only context file, starting at the requested line when supplied. |
+| `validate` | `repository`, `scope`, optional `requirement` | Current admission preflight result. A passing check creates no proposal and grants no execution authority. |
+
+Each discovery result is at most 1,536 serialized bytes. Pass `next_cursor` back as `cursor` with the same arguments to continue when needed. A null cursor marks the end. A stale cursor requires restarting the read. The issue text begins with the title, whose length is supplied separately. Source offsets are relative to the excerpt. The tool emits outcome and request and response fingerprints on stderr. Retain the local launcher diagnostics for audit evidence.
+
+Use `complete(issue_url, optional scope)` to retain a whole issue revision in order. Use `state(issue_url, optional scope)` to recover completion, outstanding progress and approved requirement digests. Use `replay(issue_url, cursor)` with the returned revision and one-based page ordinal to retrieve a saved page. Keep `.local/v5-discovery/` private.
+
+OpenCode carries its own schemas and conversation history. Fetch only the excerpts required for the current decision and start a fresh session when a long conversation leaves little context. The separate engineering request budgets its prompt against the configured context, generation and chat-template reserves. It can use exact approved-symbol excerpts for oversized implementation prompts and blocks before inference if the required prompt still exceeds the budget.
 
 ## Verify effective restrictions
 
-From the dedicated workspace with the matching V2 CLI, use `& $v2 debug config`, `& $v2 debug agents`, `& $v2 models` and `& $v2 mcp list`. For an isolated CLI check use `--standalone` before the subcommand and a clean OpenCode data/config home. Inspect the actual location and configuration sources, verify that every offered model has provider `ollama`, and confirm the `lite` MCP connection and six operations in the live session or its local diagnostic log. A one-shot standalone `mcp list` can show no connected servers before the session initializes its location; a config document alone does not prove a connection.
+From the dedicated workspace with the matching V2 CLI, use `& $v2 debug config`, `& $v2 debug agents`, `& $v2 models` and `& $v2 mcp list`. For an isolated CLI check use `--standalone` before the subcommand and a clean OpenCode data/config home. Inspect the actual location and configuration sources, verify that every offered model has provider `ollama`, and confirm the `lite` MCP connection and seven tools in the live session or its local diagnostic log. A one-shot standalone `mcp list` can show no connected servers before the session initializes its location; a config document alone does not prove a connection.
 
-The only allowed tool actions are `lite_status`, `lite_requirements`, `lite_propose`, `lite_progress`, `lite_telemetry` and `lite_prepare_escalation`. Shell, file modification, subagent, external web and other MCP operations should be unavailable. Stop if any is offered. Title and summary use the locally configured Qwen model where invoked; cloud providers are denied. Before using any real data, check inherited global, managed and connected-account policy. Broader policy can override a project profile. OpenCode policy is an additional interface constraint; the harness admission policy and Docker execution controls are separate.
+The only allowed tool actions are `lite_discover`, `lite_status`, `lite_requirements`, `lite_propose`, `lite_progress`, `lite_telemetry` and `lite_prepare_escalation`. Shell, file modification, subagent, external web and other MCP operations should be unavailable. Stop if any is offered. Title and summary use the locally configured Qwen model where invoked. The profile denies cloud providers. Before using any real data, check inherited global, managed and connected-account policy. Broader policy can override a project profile. OpenCode policy is an additional interface constraint. Harness admission policy and Docker execution controls are separate.
 
 ## Alpha limitations and trust boundaries
 
@@ -40,8 +60,8 @@ The only allowed tool actions are `lite_status`, `lite_requirements`, `lite_prop
   are defence in depth, not a guarantee against hostile code.
 - Generated regression tests may depend on the acceptance environment.
   Qualify standalone tests against the target repository before integration.
-- Scoped prompt context currently applies to the Git patch selector.
-  Larger or dependency-heavy tasks may require escalation.
+- Larger or dependency-heavy tasks may require escalation when the required
+  exact edit context exceeds the model's budget.
 - Restart the MCP backend after engine updates to avoid stale imports.
 - Failed missions may require owner-controlled, evidence-preserving recovery.
 - Acceptance requires the configured, locally available container images.
