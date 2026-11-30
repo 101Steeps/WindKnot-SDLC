@@ -2,17 +2,24 @@
 import ast
 import json
 import os
+import re
 import sys
 
 import lite_mission as lite
 import lite_opencode_github as github
 import lite_opencode_policy as local
+from lite_opencode_consumer import safe
 from lite_profiles import IDENTIFIER, checked_source, require, scope_parts, scoped_path
+from windknot_store import Blocked, atomic_json, lock, read_json
 
 
 RESPONSE_BYTES = 1536
+EVIDENCE = lite.ROOT / '.local/v5-discovery'
 OPERATIONS = {
     'issue': ({'issue_url'}, {'cursor'}),
+    'complete': ({'issue_url'}, {'scope'}),
+    'state': ({'issue_url'}, {'scope'}),
+    'replay': ({'issue_url', 'cursor'}, set()),
     'scopes': ({'repository'}, {'cursor'}),
     'scope': ({'repository', 'scope'}, {'cursor'}),
     'verification': ({'repository', 'scope'}, {'cursor'}),
@@ -26,13 +33,18 @@ def serialized(value):
     return json.dumps(value, separators=(',', ':'))
 
 
+def revision_for(result, items, owner):
+    return lite.sha(serialized([result, owner, items]).encode('ascii'))[:24]
+
+
 def page(result, key, items, cursor, *, revision=None):
     """Fit the serialized response and resume only against the same data."""
-    revision = lite.sha(serialized([result, revision, items]).encode('ascii'))[:24]
+    revision = revision_for(result, items, revision)
     offset = 0
     if cursor is not None:
         pin, _, index = cursor.partition(':')
         require(pin == revision, 'discovery_page_changed')
+        require(re.fullmatch('[1-9][0-9]{0,5}', index), 'invalid_discovery_cursor')
         offset = int(index)
     require(offset <= len(items), 'invalid_discovery_cursor')
     low, high = offset, min(len(items), offset + RESPONSE_BYTES)
@@ -50,21 +62,103 @@ def page(result, key, items, cursor, *, revision=None):
     return best
 
 
-def issue_details(url, cursor):
+def issue_route(url):
     identity, number = github.issue_identity(url)
     repository = github.registration(identity)['repository']
-    local.repository_policy(repository)
+    policy = local.repository_policy(repository)
     local.repository_root(repository)
-    issue = github.read_issue(f'https://github.com/{identity}/issues/{number}')
+    return f'https://github.com/{identity}/issues/{number}', repository, number, policy
+
+
+def evidence_directory(url):
+    return safe(EVIDENCE / lite.sha(url.encode('ascii')))
+
+
+def issue_content(url):
+    canonical, repository, number, policy = issue_route(url)
+    owner = [canonical, lite.sha(serialized(policy).encode('ascii'))]
+    issue = github.read_issue(canonical)
     title, body = issue['title'], issue['body']
     text = title + ('\n' + body if body else '')
     data = text.encode('utf-8')
     require(len(data) <= 32768, 'issue_text_too_large')
     lite.scan('issue.txt', data)
-    return page({'repository': repository, 'number': number, 'state': issue['state'],
-                 'content_trust': 'untrusted', 'title_length': len(title),
-                 'body_status': 'missing' if body is None else 'present' if body else 'empty'},
-                'text', text, cursor, revision=identity)
+    header = {'repository': repository, 'number': number, 'state': issue['state'],
+              'content_trust': 'untrusted', 'title_length': len(title),
+              'body_status': 'missing' if body is None else 'present' if body else 'empty'}
+    return header, text, owner
+
+
+def issue_details(url, cursor):
+    header, text, owner = issue_content(url)
+    return retain_page(header, text, owner, cursor)
+
+
+def retain_page(header, text, owner, cursor):
+    canonical = owner[0]
+    revision = revision_for(header, text, owner)
+    result = page(header, 'text', text, cursor, revision=owner)
+    directory = evidence_directory(canonical)
+    with lock(safe(directory / 'issue.lock'), 'discovery_evidence_busy_retry'):
+        path = safe(directory / (revision + '.json'))
+        current = safe(directory / 'current.json')
+        record = read_json(path) if path.exists() else {
+            'revision': revision, 'owner': owner, 'url': canonical, 'repository': header['repository'],
+            'number': header['number'], 'pages': [], 'next_cursor': None, 'complete': False}
+        previous = next((item for item in record['pages'] if item['cursor'] == cursor), None)
+        if previous:
+            require(previous['page'] == result, 'discovery_evidence_changed')
+        else:
+            require(not record['complete'] and cursor == record['next_cursor'],
+                    'discovery_cursor_out_of_order')
+            record['pages'].append({'cursor': cursor, 'page': result})
+            record['next_cursor'] = result['next_cursor']
+            record['complete'] = result['next_cursor'] is None
+            atomic_json(path, record)
+        if cursor is None:
+            atomic_json(current, {'revision': revision})
+        return result
+
+
+def complete_issue(url, scope):
+    header, text, owner = issue_content(url)
+    cursor = None
+    for _ in range(192):
+        result = retain_page(header, text, owner, cursor)
+        cursor = result['next_cursor']
+        if cursor is None:
+            state = retained(url, scope, None)
+            require(state['complete'] and state['revision'] == revision_for(header, text, owner),
+                    'discovery_evidence_changed')
+            return state
+    raise ValueError('discovery_page_limit_incomplete')
+
+
+def retained(url, scope, cursor):
+    canonical, repository, number, policy = issue_route(url)
+    directory = evidence_directory(canonical)
+    current = safe(directory / 'current.json')
+    require(current.is_file(), 'discovery_evidence_unavailable')
+    revision = read_json(current)['revision']
+    require(re.fullmatch('[0-9a-f]{24}', revision), 'discovery_evidence_changed')
+    record = read_json(safe(directory / (revision + '.json')))
+    policy_sha = lite.sha(serialized(policy).encode('ascii'))
+    require(record['owner'] == [canonical, policy_sha] and record['revision'] == revision,
+            'discovery_evidence_policy_changed')
+    if cursor is not None:
+        claimed, _, ordinal = cursor.partition(':')
+        require(claimed == revision and re.fullmatch('[1-9][0-9]{0,5}', ordinal)
+                and int(ordinal) <= len(record['pages']), 'discovery_replay_page_unavailable')
+        return record['pages'][int(ordinal) - 1]['page']
+    result = {'issue_url': canonical, 'repository': repository, 'number': number, 'revision': revision,
+              'policy_sha256': policy_sha, 'retained_pages': len(record['pages']),
+              'first_replay_cursor': revision + ':1', 'next_cursor': record['next_cursor'],
+              'complete': record['complete']}
+    if scope is not None:
+        spec = local.scope_policy(policy, scope)
+        result.update(scope=scope, requirement_sha256=lite.sha(spec['requirement'].encode('utf-8')),
+                      test_requirement_sha256=lite.sha(spec['test_requirement'].encode('utf-8')))
+    return result
 
 
 def permitted_paths(spec):
@@ -117,9 +211,9 @@ def discover(operation, **arguments):
         require(len(payload) <= RESPONSE_BYTES, 'discovery_response_too_large')
         event.update(outcome=result.get('status', 'success'), response_sha256=lite.sha(payload.encode('ascii')))
         return result
-    except (ValueError, OSError, SyntaxError, TypeError, KeyError, RecursionError) as error:
+    except (Blocked, ValueError, OSError, SyntaxError, TypeError, KeyError, RecursionError) as error:
         reason = str(error)
-        event.update(outcome='unavailable', reason=reason if type(error) is ValueError
+        event.update(outcome='unavailable', reason=reason if isinstance(error, (Blocked, ValueError))
                      and reason.isidentifier() else 'discovery_unavailable')
         raise ValueError(event['reason']) from None
     finally:
@@ -132,6 +226,10 @@ def read(operation, args):
     cursor = args.get('cursor')
     if operation == 'issue':
         return issue_details(args['issue_url'], cursor)
+    if operation == 'complete':
+        return complete_issue(args['issue_url'], args.get('scope'))
+    if operation in ('state', 'replay'):
+        return retained(args['issue_url'], args.get('scope'), cursor)
     repository = args['repository']
     scope = args.get('scope')
     if operation == 'validate':

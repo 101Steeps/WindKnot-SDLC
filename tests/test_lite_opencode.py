@@ -51,6 +51,7 @@ class ConsumerRouting(unittest.TestCase):
         self.enterContext(patch.object(lite, 'STORE', self.directory / 'receipts'))
         self.enterContext(patch.object(mcp.local, 'POLICIES', self.directory / 'owner-policy.json'))
         self.enterContext(patch.object(mcp.local, 'PROPOSALS', self.directory / 'local-proposals'))
+        self.enterContext(patch.object(mcp.discovery, 'EVIDENCE', self.directory / 'discovery-evidence'))
         self.enterContext(patch.object(mcp, 'WORK', self.directory / 'progress'))
 
     def register_policy(self, *repositories):
@@ -233,7 +234,8 @@ class ConsumerRouting(unittest.TestCase):
                 self.assertEqual((issue['state'], issue['body_status'], issue['text']),
                                  ('closed', 'missing', 'Read me'))
         run.assert_not_called()
-        self.assertEqual(before, {p: p.read_bytes() for p in self.directory.rglob('*') if p.is_file()})
+        self.assertEqual(before, {p: p.read_bytes() for p in self.directory.rglob('*')
+                                  if p.is_file() and not p.is_relative_to(mcp.discovery.EVIDENCE)})
         self.assertFalse(mcp.WORK.exists())
         self.assertFalse(mcp.local.PROPOSALS.exists())
         events = [json.loads(line) for line in log.getvalue().splitlines()]
@@ -246,6 +248,31 @@ class ConsumerRouting(unittest.TestCase):
         denial = call('propose', repository='one', scope='outside-policy', requirement='Other work')
         self.assertEqual(denial['status'], 'rejected')
         self.assertEqual(mcp.local.load(denial['id'])['reason'], 'scope_not_approved')
+
+    def test_five_issue_pages_are_ordered_and_recoverable_without_refetching(self):
+        self.github_registry()
+        self.register_policy()
+        url = 'https://github.com/team/first/issues/5'
+        issue = {'state': 'open', 'title': 'Synthetic issue', 'body': 'a' * 5600}
+        with redirect_stderr(StringIO()), patch.object(mcp.github, 'read_issue', return_value=issue) as read:
+            first = call('discover', operation='issue', issue_url=url)
+            revision, offset = first['next_cursor'].split(':')
+            with self.assertRaisesRegex(ValueError, 'discovery_cursor_out_of_order'):
+                call('discover', operation='issue', issue_url=url, cursor=f'{revision}:{int(offset) + 1}')
+            state = call('discover', operation='complete', issue_url=url, scope='value-scope')
+            self.assertEqual(state['retained_pages'], 5)
+            self.assertTrue(state['complete'])
+            self.assertIsNone(state['next_cursor'])
+            read.reset_mock()
+            pages = [call('discover', operation='replay', issue_url=url, cursor=f'{revision}:{i}')
+                     for i in range(1, 6)]
+            self.assertEqual(state, call('discover', operation='state', issue_url=url, scope='value-scope'))
+            read.assert_not_called()
+        self.assertEqual(''.join(page['text'] for page in pages), issue['title'] + '\n' + issue['body'])
+        for previous, current in zip(pages, pages[1:]):
+            self.assertEqual(previous['next_cursor'], f'{revision}:{current["offset"]}')
+        self.assertEqual(state['requirement_sha256'], lite.sha(b'Change value to 11'))
+        self.assertFalse(mcp.local.PROPOSALS.exists())
 
     def test_discovery_rejects_unadmitted_repositories_and_out_of_scope_paths(self):
         self.github_registry()
