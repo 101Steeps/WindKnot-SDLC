@@ -37,7 +37,7 @@ Promotion archives committed files and checks each archived blob against Git. Th
 
 ## Owner policy and integration contracts
 
-The repository has the Lite stdio adapter, a shared OpenCode profile and candidate-bound mission evidence. Live OpenCode registration and catalogue verification depend on #9. Repository-wide qualification and authoritative independent-review and provenance checks depend on #5 and #8. #7 governs execution lifecycle within Lite sessions. The CLI reports these missing capabilities as blockers. It does not interpret a copied profile, a direct stdio probe, a focused mission pass or an editable pass flag as sufficient proof.
+The repository has the Lite stdio adapter, a shared OpenCode profile and candidate-bound mission evidence. The [OpenCode 2.4.2 startup adapter](opencode-live-startup.md) implements live registration and checks the six tools available in this profile. Repository-wide qualification and authoritative independent-review and provenance checks depend on #5 and #8. #7 governs execution lifecycle within Lite sessions. The CLI reports missing capabilities as blockers. It does not interpret a copied profile, a direct stdio probe, a focused mission pass or an editable pass flag as sufficient proof.
 
 The owner keeps `policy.json` in the install directory with schema integer `1`, a nonempty `required_checks` list of approved check IDs, and `opencode_sha256` for the approved 2.4.2 executable. Optionally specify an absolute `opencode_path` if the matching Desktop executable is installed outside the default location. When the qualified adapters become available, the owner installs them under `integrations` and pins their exact SHA-256 digests in `startup_sha256` and `qualification_sha256`. Keep the policy, adapters and runtime state writable only by trusted local operators. Adapter code runs with the operator's authority. Neither candidate code, issue text nor a model may supply the adapters or grant approval.
 
@@ -48,4 +48,4 @@ The coordinator checks the OpenCode executable hash and version, and probes loop
 
 ## Verify locally
 
-Run `python -B -m unittest discover -s tests` from the source checkout. The synthetic runtime tests use real Git snapshots and OS locks, with test-only stand-ins at the integration boundaries. They exercise qualification, promotion, selection, session isolation, rollback, recovery and rejection. A real Windows end-to-end launch remains gated on qualified startup and evidence adapters.
+Run `python -B -m unittest discover -s tests` from the source checkout. The synthetic runtime tests use real Git snapshots and OS locks, with test-only stand-ins at the integration boundaries. They exercise qualification, promotion, selection, session isolation, rollback, recovery and rejection. The [live startup check](opencode-live-startup.md) verifies the startup adapter separately. Stable promotion also requires the qualification adapter.

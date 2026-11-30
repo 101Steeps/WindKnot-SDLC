@@ -321,8 +321,24 @@ def valid_argument(spec, value):
     return 'pattern' not in spec or re.fullmatch(spec['pattern'], value) is not None
 
 
+def observe_catalogue(server, result):
+    """Record what the managed OpenCode child received during this handshake."""
+    challenge = os.environ.get('LITE_STARTUP_CHALLENGE', '')
+    directory = os.environ.get('LITE_STARTUP_RECEIPTS')
+    if not directory or not re.fullmatch(r'[a-f0-9]{32}', challenge):
+        return
+    from windknot_store import atomic_json
+
+    backend = Path(__file__).resolve()
+    atomic_json(Path(directory) / (str(os.getpid()) + '.json'),
+                {'challenge': challenge, 'pid': os.getpid(), 'backend': str(backend),
+                 'backend_sha256': lite.sha(backend.read_bytes()),
+                 'server': server, 'tools': sorted(tool['name'] for tool in result['tools'])})
+
+
 def serve():
     os.chdir(lite.ROOT)
+    initialized = None
     for line in sys.stdin:
         request = lite.strict_json(line)
         if 'id' not in request:
@@ -339,6 +355,14 @@ def serve():
                 print(f'{method}: {message} ({type(error).__name__})', file=sys.stderr, flush=True)
                 response['result'] = {'isError': True, 'content': [{'type': 'text', 'text': message}]}
         print(json.dumps(response), flush=True)
+        result = response.get('result', {})
+        if method == 'initialize':
+            initialized = result.get('serverInfo')
+        elif method == 'tools/list' and initialized and 'tools' in result:
+            try:
+                observe_catalogue(initialized, result)
+            except OSError:
+                print('tools/list: startup observation unavailable', file=sys.stderr, flush=True)
 
 
 if __name__ == '__main__':
