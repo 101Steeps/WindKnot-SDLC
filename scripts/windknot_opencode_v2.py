@@ -4,13 +4,18 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
+import re
 import secrets
 import socket
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Thread
 import time
+from uuid import uuid4
 
 from lite_mission import strict_json
 from windknot_store import Blocked, atomic_json, digest, plain, read_json
@@ -19,10 +24,201 @@ from windknot_store import Blocked, atomic_json, digest, plain, read_json
 VERSION = '2.4.2'
 AGENT = 'lite'
 MODEL = 'qwen3.5:4b'
+OLLAMA_VERSION = '0.40.18'
+MAX_GENERATION = 1024
+MAX_REQUEST = 262144
 LOOPBACK_PROVIDER = {'settings': {'baseURL': 'http://127.0.0.1:11434/v1'}}
-TOOL_NAMES = {'status', 'requirements', 'propose', 'progress', 'telemetry', 'prepare_escalation'}
+TOOL_NAMES = {'discover', 'status', 'requirements', 'propose', 'progress', 'telemetry', 'prepare_escalation'}
 TOOLS = sorted('lite_' + name for name in TOOL_NAMES)
 MCP_API = '/api/experimental/mcp/lite'
+
+
+def prompt_budget(request, context):
+    """Bound the text-only Qwen renderer before dispatching an OpenCode request."""
+    messages = request['messages']
+    tools = request.get('tools') or []
+    if not isinstance(messages, list) or not messages or not isinstance(tools, list):
+        raise Blocked('planner_request_shape_unsupported')
+    for message in messages:
+        content = message.get('content')
+        if (message['role'] not in ('system', 'user', 'assistant', 'tool', 'developer')
+                or not (content is None or isinstance(content, str)
+                        or isinstance(content, list) and all(part.get('type') == 'text'
+                            and isinstance(part.get('text'), str) for part in content))):
+            raise Blocked('planner_requires_text_only_messages')
+    names = [tool['function']['name'] for tool in tools if tool['type'] == 'function']
+    if len(names) != len(tools) or not set(names) <= set(TOOLS) or len(names) != len(set(names)):
+        raise Blocked('planner_unapproved_tool_schema')
+
+    def renderer_bytes(value):
+        # ASCII JSON bounds text bytes and JSON escaping, including Go's extra HTML escapes.
+        encoded = json.dumps(value, ensure_ascii=True)
+        return len(encoded) + 5 * sum(encoded.count(char) for char in '<>&')
+
+    # Bound the versioned tool pre/postamble, role and thinking markers, and XML tool calls.
+    call_overhead = 0
+    for message in messages:
+        for call in message.get('tool_calls') or []:
+            arguments = strict_json(call['function']['arguments'])
+            if not isinstance(arguments, dict):
+                raise Blocked('planner_tool_arguments_unsupported')
+            call_overhead += 128 + 64 * len(arguments) + renderer_bytes(arguments)
+    bound = {'history_upper_bound': renderer_bytes(messages),
+             'schemas_upper_bound': renderer_bytes(tools),
+             'template_reserve': 1536 + 96 * len(messages) + 32 * len(tools) + call_overhead,
+             'generation_reserve': MAX_GENERATION, 'context': context}
+    if sum(value for key, value in bound.items() if key != 'context') > context:
+        raise Blocked('planner_context_budget_exceeded_start_fresh_or_compact')
+    return bound
+
+
+def ollama_context():
+    from lite_mission import Ollama
+
+    client = Ollama()
+    version = client.request('GET', '/api/version', timeout=3)
+    runtime = client.request('POST', '/api/show', {'model': MODEL}, timeout=3)
+    parameters = [line.split() for line in runtime.get('parameters', '').splitlines()
+                  if line.split()[:1] == ['num_ctx']]
+    if (version.get('version') != OLLAMA_VERSION or runtime.get('template', '').strip() != '{{ .Prompt }}'
+            or runtime['model_info'].get('general.architecture') not in {'qwen35', 'qwen3.5'}
+            or len(parameters) != 1 or len(parameters[0]) != 2
+            or not parameters[0][1].isdigit() or not 16384 <= int(parameters[0][1]) <= 65536):
+        raise Blocked('planner_requires_approved_qwen_renderer_and_explicit_num_ctx')
+    return int(parameters[0][1])
+
+
+def local_planner_tags():
+    from lite_mission import Ollama
+
+    tags = Ollama().request('GET', '/api/tags', timeout=3)['models']
+    matches = [tag for tag in tags if tag['name'] == MODEL and not tag.get('remote_host')
+               and not tag.get('remote_model')]
+    if len(matches) != 1:
+        raise Blocked('planner_model_not_approved')
+    return matches
+
+
+class BudgetHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path != '/api/tags':
+            self.send_error(404)
+            return
+        try:
+            payload = json.dumps({'models': local_planner_tags()}).encode('utf-8')
+        except (OSError, ValueError, KeyError, Blocked):
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        if self.path == '/api/show':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 1024:
+                    raise ValueError
+                payload = strict_json(self.rfile.read(size).decode('utf-8'))
+                if payload.get('model', payload.get('name')) != MODEL:
+                    raise ValueError
+                local_planner_tags()
+            except (OSError, ValueError, KeyError, AttributeError, Blocked):
+                self.send_error(403)
+                return
+            self.forward('POST', json.dumps({'model': MODEL}).encode('ascii'))
+            return
+        if (self.path != '/v1/chat/completions'
+                or not secrets.compare_digest(self.headers.get('Authorization', ''),
+                                               'Bearer ' + self.server.secret)):
+            self.send_error(403)
+            return
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= MAX_REQUEST:
+                raise Blocked('planner_request_size_unsupported')
+            payload = strict_json(self.rfile.read(size).decode('utf-8'))
+            if payload.get('model') != MODEL:
+                raise Blocked('planner_model_not_approved')
+            local_planner_tags()
+            bound = prompt_budget(payload, ollama_context())
+            requested = payload.get('max_completion_tokens', payload.get('max_tokens', MAX_GENERATION))
+            if type(requested) is not int or requested <= 0:
+                raise Blocked('planner_generation_budget_invalid')
+            payload['max_tokens'] = min(requested, MAX_GENERATION)
+            payload.pop('max_completion_tokens', None)
+            if payload.get('stream'):
+                payload['stream_options'] = {'include_usage': True}
+        except Blocked as error:
+            self.block(str(error))
+            return
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            self.block('planner_budget_unavailable')
+            return
+        self.forward('POST', json.dumps(payload).encode('utf-8'), bound)
+
+    def block(self, reason):
+        atomic_json(self.server.usage / (uuid4().hex + '.json'), {'outcome': 'blocked', 'reason': reason})
+        data = json.dumps({'error': {'message': reason, 'type': 'invalid_request_error'}}).encode('ascii')
+        self.send_response(400)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def forward(self, method, body=None, bound=None):
+        connection = http.client.HTTPConnection('127.0.0.1', 11434, timeout=120)
+        observed = None
+        started = time.monotonic()
+        try:
+            connection.request(method, self.path, body=body, headers={'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            media = response.getheader('Content-Type', 'application/json')
+            self.send_response(response.status)
+            self.send_header('Content-Type', media)
+            self.end_headers()
+            if 'text/event-stream' in media:
+                while line := response.readline(MAX_REQUEST):
+                    if line.startswith(b'data: {'):
+                        observed = strict_json(line[6:].decode('utf-8')).get('usage') or observed
+                    self.wfile.write(line)
+                    self.wfile.flush()
+            else:
+                data = response.read(MAX_REQUEST + 1)
+                if len(data) > MAX_REQUEST:
+                    return
+                if bound and response.status == 200:
+                    observed = strict_json(data.decode('utf-8')).get('usage')
+                self.wfile.write(data)
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        finally:
+            connection.close()
+            if bound:
+                usage = {key: observed[key] for key in ('prompt_tokens', 'completion_tokens')
+                         if isinstance(observed, dict) and type(observed.get(key)) is int}
+                atomic_json(self.server.usage / (uuid4().hex + '.json'),
+                            {**bound, **usage, 'elapsed_ms': round((time.monotonic() - started) * 1000),
+                             'outcome': 'measured' if len(usage) == 2 else 'unmeasured'})
+
+
+@contextmanager
+def budget_gateway(workspace):
+    with ThreadingHTTPServer(('127.0.0.1', 0), BudgetHandler) as server:
+        server.secret = secrets.token_urlsafe(32)
+        server.usage = workspace / 'planner-usage'
+        server.usage.mkdir(exist_ok=True)
+        plain(server.usage, stat.S_ISDIR)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield {'baseURL': f'http://127.0.0.1:{server.server_port}/v1', 'apiKey': server.secret}
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def rule(action, resource, effect):
@@ -267,8 +463,9 @@ def verify_profile(server, config):
             or lite[0]['permissions'] != defaults + configured + suffix):
         raise Blocked('opencode_effective_lite_agent_mismatch')
     providers = server.location_data('/api/provider')
+    endpoint = config['providers']['ollama']['settings']['baseURL']
     if (len(providers) != 1 or providers[0]['id'] != 'ollama'
-            or providers[0]['settings'].get('baseURL') != LOOPBACK_PROVIDER['settings']['baseURL']):
+            or providers[0]['settings'].get('baseURL') != endpoint):
         raise Blocked('opencode_effective_provider_not_local')
     model = server.location_data('/api/model/default')
     if not model or model['providerID'] != 'ollama' or model['modelID'] != MODEL:
@@ -296,24 +493,35 @@ def verify_catalogue(receipts, challenge, request):
     return ['lite_' + name for name in record['tools']]
 
 
+def managed_profile(workspace, config, gateway):
+    managed = workspace / 'opencode.jsonc'
+    if managed.exists():
+        plain(managed, stat.S_ISREG)
+        previous = strict_json(managed.read_text(encoding='utf-8'))
+        settings = previous.get('providers', {}).get('ollama', {}).get('settings', {})
+        if (settings.keys() == {'baseURL', 'apiKey'}
+                and re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}/v1', settings['baseURL'])
+                and re.fullmatch(r'[A-Za-z0-9_-]{43}', settings['apiKey'])):
+            previous['providers']['ollama']['settings'] = LOOPBACK_PROVIDER['settings']
+        if previous != config:
+            raise Blocked('opencode_managed_profile_changed')
+    config['providers'] = {'ollama': {'settings': gateway}}
+    atomic_json(managed, config)
+
+
 @contextmanager
 def open_session(request):
     workspace = Path(request['workspace']).resolve()
     config = profile(request)
     if digest(Path(request['opencode']).read_bytes()) != request['opencode_sha256']:
         raise Blocked('opencode_executable_hash_mismatch')
-    managed = workspace / 'opencode.jsonc'
-    if managed.exists():
-        plain(managed, stat.S_ISREG)
-        if strict_json(managed.read_text(encoding='utf-8')) != config:
-            raise Blocked('opencode_managed_profile_changed')
-    else:
-        atomic_json(managed, config)
     challenge = secrets.token_hex(16)
     temp_home = workspace / 'tmp'
     temp_home.mkdir(exist_ok=True)
     plain(temp_home, stat.S_ISDIR)
-    with TemporaryDirectory(prefix='mcp-', dir=workspace) as folder:
+    with (TemporaryDirectory(prefix='mcp-', dir=workspace) as folder,
+          budget_gateway(workspace) as gateway):
+        managed_profile(workspace, config, gateway)
         receipts = Path(folder)
         env = {**request['environment'], 'LITE_STARTUP_CHALLENGE': challenge,
                'LITE_STARTUP_RECEIPTS': str(receipts), 'OPENCODE_DISABLE_AUTOUPDATE': 'true',

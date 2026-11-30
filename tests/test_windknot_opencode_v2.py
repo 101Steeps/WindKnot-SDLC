@@ -54,6 +54,22 @@ class OpenCodeStartupTests(unittest.TestCase):
                 with self.assertRaisesRegex(Blocked, 'backend_or_catalogue_mismatch'):
                     adapter.verify_catalogue(self.workspace, challenge, self.request)
 
+    def test_budget_includes_actual_history_tools_template_and_generation(self):
+        request = {'messages': [{'role': 'system', 'content': 'local policy'},
+                                {'role': 'user', 'content': 'query'},
+                                {'role': 'tool', 'content': 'retrieved material' * 20}],
+                   'tools': [{'type': 'function', 'function': {'name': 'lite_discover',
+                                                                'description': 'schema' * 40}}]}
+        bound = adapter.prompt_budget(request, 16384)
+        self.assertGreater(bound['history_upper_bound'], len('retrieved material' * 20))
+        self.assertGreater(bound['schemas_upper_bound'], len('schema' * 40))
+        self.assertGreater(bound['template_reserve'], 1536)
+        self.assertEqual(bound['generation_reserve'], 1024)
+        limit = sum(value for key, value in bound.items() if key != 'context')
+        adapter.prompt_budget(request, limit)
+        with self.assertRaisesRegex(Blocked, 'planner_context_budget_exceeded'):
+            adapter.prompt_budget(request, limit - 1)
+
     @unittest.skipUnless(os.name == 'nt' and os.environ.get('WINDKNOT_LIVE_OPENCODE') == '1',
                          'enable explicitly with WINDKNOT_LIVE_OPENCODE=1')
     def test_live_opencode_connects_to_its_lite_backend(self):

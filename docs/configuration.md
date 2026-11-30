@@ -38,6 +38,8 @@ Retrieval uses an anonymous HTTPS GET to the fixed GitHub issue API. The reader 
 
 Each discovery result is at most 1,536 serialized bytes. Pass `next_cursor` back as `cursor` with the same arguments to continue when needed. A null cursor marks the end. A stale cursor requires restarting the read. The issue text begins with the title, whose length is supplied separately. Source offsets are relative to the excerpt. The tool emits outcome and request and response fingerprints on stderr. Retain the local launcher diagnostics for audit evidence.
 
+Use `complete(issue_url, optional scope)` to retain a whole issue revision in order. Use `state(issue_url, optional scope)` to recover completion, outstanding progress and approved requirement digests. Use `replay(issue_url, cursor)` with the returned revision and one-based page ordinal to retrieve a saved page. Keep `.local/v5-discovery/` private.
+
 OpenCode carries its own schemas and conversation history. Fetch only the excerpts required for the current decision and start a fresh session when a long conversation leaves little context. The separate engineering request budgets its prompt against the configured context, generation and chat-template reserves. It can use exact approved-symbol excerpts for oversized implementation prompts and blocks before inference if the required prompt still exceeds the budget.
 
 ## Verify effective restrictions

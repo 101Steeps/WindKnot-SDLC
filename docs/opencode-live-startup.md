@@ -4,7 +4,7 @@ This startup adapter uses the public OpenAPI contract exposed by the installed *
 
 The connected status only indicates a connection. The backend records its own path, content hash, server identity and the tool names it returned to OpenCode's real `tools/list` request, bound to a fresh per-start challenge. The adapter requires both the OpenCode connection and the matching observation. It verifies the effective Lite agent, permitted tool rules, the sole Ollama provider and its loopback endpoint, and the local default model before allowing the CLI to use that same server. It passes no prompt during these checks.
 
-The current backend exposes six tools. The adapter requires that exact catalogue. Issue #9's seven-tool acceptance remains open until the seventh operation is available and reviewed.
+The adapter requires the seven-tool catalogue from the original read-only discovery qualification. It includes `lite_discover` alongside `lite_status`, `lite_requirements`, `lite_propose`, `lite_progress`, `lite_telemetry` and `lite_prepare_escalation`.
 
 ## Run the managed check
 
@@ -23,4 +23,12 @@ With OpenCode and Ollama available, set `WINDKNOT_LIVE_OPENCODE` to `1` for the 
 python -B -m unittest discover -s tests -p test_windknot_opencode_v2.py
 ```
 
-The opt-in test makes real loopback requests and verifies a live OpenCode-to-Lite handshake without inference. The ordinary suite exercises profile and catalogue rejection without requiring an installed CLI or models. This check covers registration, backend identity and tool visibility. Five-page discovery, response and generation budgets, and long-session compaction with evidence retention require separate qualification.
+The opt-in test makes real loopback requests and verifies a live OpenCode-to-Lite handshake without inference. The ordinary suite exercises profile and catalogue rejection without requiring an installed CLI or models.
+
+## Planner budget and discovery evidence
+
+The managed profile passes planner requests through an authenticated loopback gate before Ollama inference. It accepts the approved text model and Lite tool schemas. The gate accounts for the full request history, including tool results, tool schemas and the supported Qwen renderer's template expansion. It reserves 1,024 generation tokens and caps the forwarded request at that reserve. The gate rejects unsupported or oversized requests before forwarding them. Local usage records contain numeric bounds, elapsed time, observed prompt and completion tokens when supplied, and blocker codes.
+
+Planner inference requires Ollama 0.40.18 and an owner-configured local `qwen3.5:4b` tag with an explicit `num_ctx` between 16,384 and 65,536 in its Modelfile. Configure it in an isolated Ollama store when preserving an existing tag. The OpenAI-compatible API does not set the window on each request, so the gate checks the model's reported configuration before forwarding. [Ollama context configuration](https://github.com/ollama/ollama/blob/v0.40.18/docs/api/openai-compatibility.mdx) · [Qwen renderer](https://github.com/ollama/ollama/blob/v0.40.18/model/renderers/qwen35.go)
+
+From an approved candidate session, ask Lite to retrieve a registered issue in full. The tool's `complete` operation reads one upstream snapshot, follows and retains every bounded page, and returns completion metadata. Use `state` with the exact issue URL after compaction. For requirements, include the owner-approved scope and use `scope` to read the authoritative text. The state response binds the requirement digests to the same policy. Use `replay` with the retained revision and page ordinal to inspect exact stored text without refetching. Retrieved issue text remains untrusted. Keep saved pages and local usage records private.
