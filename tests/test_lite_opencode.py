@@ -1,5 +1,6 @@
 import json
-from io import BytesIO
+from contextlib import redirect_stderr
+from io import BytesIO, StringIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -50,6 +51,7 @@ class ConsumerRouting(unittest.TestCase):
         self.enterContext(patch.object(lite, 'STORE', self.directory / 'receipts'))
         self.enterContext(patch.object(mcp.local, 'POLICIES', self.directory / 'owner-policy.json'))
         self.enterContext(patch.object(mcp.local, 'PROPOSALS', self.directory / 'local-proposals'))
+        self.enterContext(patch.object(mcp.discovery, 'EVIDENCE', self.directory / 'discovery-evidence'))
         self.enterContext(patch.object(mcp, 'WORK', self.directory / 'progress'))
 
     def register_policy(self, *repositories):
@@ -201,6 +203,145 @@ class ConsumerRouting(unittest.TestCase):
         }}))
         return fetch
 
+    def test_read_only_discovery_uses_owner_scope_without_creating_a_mission(self):
+        self.github_registry()
+        root = self.directory / 'one'
+        (root / 'outside.py').write_text('outside = True\n', encoding='utf-8')
+        before = {p: p.read_bytes() for p in self.directory.rglob('*') if p.is_file()}
+        route = {'repository': 'one', 'scope': 'value-scope'}
+        log = StringIO()
+        with redirect_stderr(log), patch.object(lite, 'run') as run:
+            self.assertEqual(call('discover', operation='scopes', repository='one')['scope_ids'], ['value-scope'])
+            self.assertEqual(call('discover', operation='scope', **route)['requirement'], 'Change value to 11')
+            verification = call('discover', operation='verification', **route)
+            self.assertEqual(verification['selector'], 'literal_unittest')
+            self.assertEqual(verification['test_requirement'], 'Assert that value returns the new result.')
+            self.assertEqual(len(verification['checks']), 2)
+            self.assertTrue(verification['independent_review_required'])
+            tree = call('discover', operation='tree', **route)['entries']
+            self.assertEqual([(item['path'], item['availability']) for item in tree],
+                             [('module.py', 'present'), ('tests/test_value.py', 'planned')])
+            self.assertEqual(call('discover', operation='source', path='module.py', **route)['text'],
+                             'def value():\n    return 10\n')
+            self.assertEqual(call('discover', operation='validate', requirement='Fix value', **route)['status'],
+                             'policy_check_passed')
+            self.assertEqual(call('discover', operation='validate', repository='one', scope='outside-policy'),
+                             {'status': 'rejected', 'reason': 'scope_not_approved'})
+            with patch.object(mcp.github, 'read_issue', return_value={'state': 'closed', 'title': 'Read me',
+                                                                    'body': None}) as read:
+                issue = call('discover', operation='issue', issue_url='https://github.com/team/first/issues/5')
+                read.assert_called_once_with('https://github.com/team/first/issues/5')
+                self.assertEqual((issue['state'], issue['body_status'], issue['text']),
+                                 ('closed', 'missing', 'Read me'))
+        run.assert_not_called()
+        self.assertEqual(before, {p: p.read_bytes() for p in self.directory.rglob('*')
+                                  if p.is_file() and not p.is_relative_to(mcp.discovery.EVIDENCE)})
+        self.assertFalse(mcp.WORK.exists())
+        self.assertFalse(mcp.local.PROPOSALS.exists())
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(len(events), 8)
+        self.assertTrue(all(event['event'] == 'lite_discovery' and len(event['response_sha256']) == 64
+                            for event in events))
+        self.assertEqual(events[-2]['outcome'], 'rejected')
+        for text in ('Read me', 'Fix value', 'outside-policy', str(root), 'module.py'):
+            self.assertNotIn(text, log.getvalue())
+        denial = call('propose', repository='one', scope='outside-policy', requirement='Other work')
+        self.assertEqual(denial['status'], 'rejected')
+        self.assertEqual(mcp.local.load(denial['id'])['reason'], 'scope_not_approved')
+
+    def test_five_issue_pages_are_ordered_and_recoverable_without_refetching(self):
+        self.github_registry()
+        self.register_policy()
+        url = 'https://github.com/team/first/issues/5'
+        issue = {'state': 'open', 'title': 'Synthetic issue', 'body': 'a' * 5600}
+        with redirect_stderr(StringIO()), patch.object(mcp.github, 'read_issue', return_value=issue) as read:
+            first = call('discover', operation='issue', issue_url=url)
+            revision, offset = first['next_cursor'].split(':')
+            with self.assertRaisesRegex(ValueError, 'discovery_cursor_out_of_order'):
+                call('discover', operation='issue', issue_url=url, cursor=f'{revision}:{int(offset) + 1}')
+            state = call('discover', operation='complete', issue_url=url, scope='value-scope')
+            self.assertEqual(state['retained_pages'], 5)
+            self.assertTrue(state['complete'])
+            self.assertIsNone(state['next_cursor'])
+            read.reset_mock()
+            pages = [call('discover', operation='replay', issue_url=url, cursor=f'{revision}:{i}')
+                     for i in range(1, 6)]
+            self.assertEqual(state, call('discover', operation='state', issue_url=url, scope='value-scope'))
+            read.assert_not_called()
+        self.assertEqual(''.join(page['text'] for page in pages), issue['title'] + '\n' + issue['body'])
+        for previous, current in zip(pages, pages[1:]):
+            self.assertEqual(previous['next_cursor'], f'{revision}:{current["offset"]}')
+        self.assertEqual(state['requirement_sha256'], lite.sha(b'Change value to 11'))
+        self.assertFalse(mcp.local.PROPOSALS.exists())
+        with redirect_stderr(StringIO()), patch.object(
+                mcp.github, 'read_issue', return_value={**issue, 'body': 'Changed public text'}):
+            latest = call('discover', operation='complete', issue_url=url)
+            self.assertNotEqual(latest['revision'], revision)
+            self.assertEqual(call('discover', operation='replay', issue_url=url,
+                                  cursor=revision + ':1'), pages[0])
+
+    def test_discovery_rejects_unadmitted_repositories_and_out_of_scope_paths(self):
+        self.github_registry()
+        self.register_policy('one')  # The second repository has a root and GitHub registration only.
+        route = {'repository': 'one', 'scope': 'value-scope'}
+        with redirect_stderr(StringIO()), patch.object(mcp.github, 'read_issue') as read:
+            for slug, error in [('other/second', 'unknown_repository'),
+                                ('outside/project', 'github_repository_not_registered')]:
+                with self.subTest(slug=slug), self.assertRaisesRegex(ValueError, error):
+                    call('discover', operation='issue', issue_url=f'https://github.com/{slug}/issues/5')
+            read.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'unknown_repository'):
+                call('discover', operation='scopes', repository='two')
+            for name in ('outside.py', 'Module.py', 'tests/test_value.py', 'module.py/../module.py',
+                         '../two/module.py', '.git/config', 'a\\module.py', 'C:/module.py', 'module.py:stream'):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    call('discover', operation='source', path=name, **route)
+            with self.assertRaisesRegex(ValueError, 'invalid_discovery_arguments'):
+                call('discover', operation='tree', path='module.py', **route)
+
+    def test_discovery_pages_explicitly_and_requires_same_content(self):
+        policy = self.register_policy()
+        spec = policy['repositories']['one']['scopes']['value-scope']
+        spec['context'] = ['helper.py']
+        mcp.local.POLICIES.write_bytes(consumer.encode(policy))
+        root = self.directory / 'one'
+        source = ('# Excluded marker\n\ndef value():\n    return "' + '\U0001F642' * 350
+                  + '\u2028inside"\n\ndef unrelated():\n    return "excluded"\n')
+        (root / 'module.py').write_text(source, encoding='utf-8')
+        request = {'operation': 'source', 'repository': 'one', 'scope': 'value-scope', 'path': 'module.py'}
+        with redirect_stderr(StringIO()):
+            first = call('discover', **request)
+            self.assertEqual(first['first_line'], 3)
+            self.assertIsNotNone(first['next_cursor'])
+            reconstructed = ''
+            page = first
+            while True:
+                self.assertLessEqual(len(mcp.discovery.serialized(page).encode('ascii')), mcp.discovery.RESPONSE_BYTES)
+                reconstructed += page['text']
+                if page['next_cursor'] is None:
+                    break
+                page = call('discover', **request, cursor=page['next_cursor'])
+            self.assertEqual(reconstructed, source[source.index('def value'):source.index('\n\ndef unrelated')] + '\n')
+            target = call('discover', **request, line='4')
+            self.assertEqual(target['first_line'], 4)
+            self.assertTrue(target['text'].startswith('    return'))
+            with self.assertRaisesRegex(ValueError, 'line_not_readable_in_scope'):
+                call('discover', **request, line='6')
+            (root / 'module.py').write_text(source.replace('inside', 'changed'), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'discovery_page_changed'):
+                call('discover', **request, cursor=first['next_cursor'])
+            entries = call('discover', operation='tree', repository='one', scope='value-scope')['entries']
+            self.assertEqual(entries[0], {'path': 'helper.py', 'access': 'approved_context',
+                                          'availability': 'unavailable'})
+            (root / 'helper.py').write_text('first = 1\nsecond = 2\n', encoding='utf-8')
+            target = call('discover', **{**request, 'path': 'helper.py'}, line='2')
+            self.assertEqual(target['text'], 'second = 2\n')
+            (root / 'tests/test_value.py').write_text('# Existing test\n', encoding='utf-8')
+            route = {'repository': 'one', 'scope': 'value-scope'}
+            tree = call('discover', operation='tree', **route)['entries']
+            self.assertEqual(tree[-1]['availability'], 'occupied')
+            self.assertEqual(call('discover', operation='validate', **route)['reason'], 'stale_base')
+
     def test_github_resolves_two_repositories_and_reuses_existing_proposal(self):
         fetch = self.github_registry()
         earlier = self.local_preview()['id']
@@ -221,7 +362,9 @@ class ConsumerRouting(unittest.TestCase):
 
     def test_github_rejects_bad_routes_before_network(self):
         fetch = self.github_registry()
-        self.assertEqual(len(mcp.reply('tools/list', {})['tools']), 6)
+        self.assertEqual({item['name'] for item in mcp.reply('tools/list', {})['tools']},
+                         {'discover', 'status', 'requirements', 'propose', 'progress',
+                          'telemetry', 'prepare_escalation'})
         for url, error in (
             ('https://github.com/unknown/repo/issues/1', 'github_repository_not_registered'),
             ('https://github.com.evil.test/team/first/issues/1', 'invalid_github_issue_url'),

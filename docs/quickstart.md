@@ -1,5 +1,7 @@
 # Windows quick start
 
+For the managed PowerShell command, local runtime selection and rollback, see the [WindKnot CLI](windknot-cli.md). The manual workspace procedure below covers the original Lite qualification setup.
+
 ## 1. Prepare dependencies (network access may be needed)
 
 Use Windows x64 with Windows PowerShell 5.1, Python 3.14 (checked with 3.14.7), Git for Windows on `PATH`, [OpenCode Desktop](https://opencode.ai/) **2.4.2**, [Ollama for Windows](https://ollama.com/download/windows), and [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) using Linux containers and its containerd image store. The harness has no PyPI dependencies. Python 3.11 is the interpreter *inside the acceptance image*, not a supported host version for this alpha.

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -79,6 +80,27 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual({e['role'] for e in result['provenance'][0]['edits'].values()},
                          {'production', 'test'})
 
+    def test_dispatch_budgets_complete_prompt_and_uses_exact_excerpts(self):
+        receipt = {'calls': []}
+        source = OLD + b'# Unrelated filler\n' * 500
+        client = MockGemma(self.artifact(GOOD, TEST))
+        reserve = lite.OPTIONS['num_predict'] + bound.CHAT_TEMPLATE_RESERVE
+        with patch.object(client, 'generate', wraps=client.generate) as generate:
+            bound.dispatch(self.root, receipt, self.task, client,
+                           {'bounds.py': source}, time.monotonic(), 0, '')
+            prompt = generate.call_args.args[0]
+            self.assertLessEqual(len(prompt.encode()) + reserve, lite.OPTIONS['num_ctx'])
+            self.assertIn('return value or None', prompt)
+            self.assertNotIn('Unrelated filler', prompt)
+
+        source = b'def limit(value):\n    return "' + b'x' * lite.OPTIONS['num_ctx'] + b'"\n'
+        with patch.object(client, 'generate') as generate:
+            with self.assertRaisesRegex(ValueError, 'context_too_large'):
+                bound.dispatch(self.root, receipt, self.task, client,
+                               {'bounds.py': source}, time.monotonic(), 0, '')
+            generate.assert_not_called()
+        self.assertEqual(len(receipt['calls']), 1)
+
     def test_outside_symbol_and_signature_rejected(self):
         for n, edit in enumerate((
                 {**GOOD, 'old': 'return 7', 'new': 'return 6'},
@@ -87,6 +109,51 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(result['status'], 'partial')
             self.assertEqual(result['provenance'], [])
             self.assertEqual([c['status'] for c in result['calls']], ['symbol_scope'] * 2)
+
+    def test_single_symbol_replacement_preserves_exact_boundaries(self):
+        task = {'id': 'single', 'symbol_replacement': True, 'allowed_imports': []}
+        for ending in (b'\n', b'\r\n'):
+            before = b'# before\n\n\ndef limit(value):\n    return value or None\n\n\n\ndef untouched():\n    return 7\n'.replace(b'\n', ending)
+            scope = {'role': 'production', 'operation': 'modify', 'symbols': ['limit'],
+                     'base_sha256': bound.digest(before)}
+            for suffix in ('', '\n', '\n\n', '\n\n\n'):
+                edit = {'path': 'bounds.py', 'operation': 'replace',
+                        'new': 'def limit(value):\n    return value' + suffix}
+                data = json.dumps({'task_id': 'single', 'status': 'proposal', 'edits': [edit]})
+                files, _ = bound.proposal(data, task, {'bounds.py': before}, {'bounds.py': scope})
+                expected = before.replace(b'return value or None', b'return value')
+                self.assertEqual(files['bounds.py'], expected)
+
+    def test_single_symbol_replacement_rejects_ambiguous_and_out_of_scope_edits(self):
+        task = {'id': 'single', 'symbol_replacement': True, 'allowed_imports': []}
+        scope = {'role': 'production', 'operation': 'modify', 'symbols': ['limit'],
+                 'base_sha256': bound.digest(OLD)}
+        replacements = [
+            'def other(value):\n    return value',
+            'def limit(value):\n    return value\n\ndef untouched():\n    return 6',
+            'def limit(value, extra=0):\n    return value',
+            'def limit(value):\n    return value\n# outside',
+        ]
+        for replacement in replacements:
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(ValueError, 'symbol_scope'):
+                edit = {'path': 'bounds.py', 'operation': 'replace', 'new': replacement}
+                bound.proposal(json.dumps({'task_id': 'single', 'status': 'proposal', 'edits': [edit]}),
+                               task, {'bounds.py': OLD}, {'bounds.py': scope})
+        edit = {'path': 'bounds.py', 'operation': 'replace', 'old': 'return 7',
+                'new': 'def limit(value):\n    return value'}
+        with self.assertRaisesRegex(ValueError, 'ambiguous_anchor'):
+            bound.proposal(json.dumps({'task_id': 'single', 'status': 'proposal', 'edits': [edit]}),
+                           task, {'bounds.py': OLD}, {'bounds.py': scope})
+        duplicate = OLD + b'\ndef limit(value):\n    return value\n'
+        scope['base_sha256'] = bound.digest(duplicate)
+        edit.pop('old')
+        with self.assertRaisesRegex(ValueError, 'symbol_scope'):
+            bound.proposal(json.dumps({'task_id': 'single', 'status': 'proposal', 'edits': [edit]}),
+                           task, {'bounds.py': duplicate}, {'bounds.py': scope})
+        scope['base_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'stale_base'):
+            bound.proposal(json.dumps({'task_id': 'single', 'status': 'proposal', 'edits': [edit]}),
+                           task, {'bounds.py': OLD}, {'bounds.py': scope})
 
     def test_test_only_scope_cannot_include_production(self):
         self.task['profile'] = 'test_only'

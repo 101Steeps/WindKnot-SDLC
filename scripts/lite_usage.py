@@ -35,11 +35,15 @@ def ollama_event(receipt, call):
     status = call.get('status')
     run_id = receipt['run_id']
     attempt_id = call['id']
+
+    model_raw = call.get('model')
+    model = model_raw if isinstance(model_raw, str) and model_raw.strip() else None
+
     return {'schema_version': 1, 'usage_id': opaque('ollama', run_id, attempt_id),
             'mission_id': receipt.get('mission_id', run_id), 'change_id': receipt.get('change_id', run_id),
             'task_id': call.get('task_id'), 'attempt_id': attempt_id, 'location': 'local', 'role': role,
             'stage': stage if stage in STAGES else 'implementation',
-            'model': 'gemma4:12b-it-qat', 'provider': 'ollama', 'thinking_mode': False,
+            'model': model, 'provider': 'ollama', 'thinking_mode': False,
             'model_digest': identity.get('digest') if re.fullmatch(r'[a-f0-9]{64}', str(identity.get('digest'))) else None,
             'started_at_utc': call.get('started_at_utc'), 'ended_at_utc': call.get('ended_at_utc'),
             'elapsed_ms': call.get('elapsed_ms'), 'tokens': counts, 'timing_ms': timing,

@@ -26,6 +26,7 @@ def sha(data):
 
 
 def strict_json(text):
+    import math
     def pairs(items):
         result = {}
         for key, value in items:
@@ -33,7 +34,29 @@ def strict_json(text):
                 raise ValueError('invalid_artifact')
             result[key] = value
         return result
-    return json.loads(text, object_pairs_hook=pairs)
+
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError('invalid_artifact')
+        return value
+
+    try:
+        if isinstance(text, bytes):
+            text = text.decode('utf-8')
+        if not isinstance(text, str) or len(text.encode('utf-8')) > 4194304:
+            raise ValueError('invalid_artifact')
+        value = json.loads(text, object_pairs_hook=pairs, parse_constant=finite, parse_float=finite)
+        stack = [(value, 1)] if isinstance(value, (list, dict)) else []
+        while stack:
+            container, depth = stack.pop()
+            if depth > 64:
+                raise ValueError('invalid_artifact')
+            children = container.values() if isinstance(container, dict) else container
+            stack.extend((child, depth + 1) for child in children if isinstance(child, (list, dict)))
+        return value
+    except (UnicodeError, RecursionError):
+        raise ValueError('invalid_artifact') from None
 
 
 def artifact_json(text):
@@ -61,12 +84,16 @@ def safe_file(root, name):
 
 
 class Ollama:
-    def __init__(self, endpoint='http://127.0.0.1:11434'):
+    def __init__(self, endpoint='http://127.0.0.1:11434', *, expected_digest=None, structured_schema=None):
         url = urlsplit(endpoint)
         if (url.scheme != 'http' or url.username or url.password or url.path not in ('', '/')
                 or url.query or url.fragment or not ipaddress.ip_address(url.hostname).is_loopback):
             raise ValueError('scope_denied')
         self.host, self.port = url.hostname, url.port or 11434
+        if expected_digest is not None and not re.fullmatch(r'[a-f0-9]{64}', expected_digest):
+            raise ValueError('invalid_model_identity')
+        self.expected_digest = expected_digest
+        self.structured_schema = structured_schema
         self.identity = None
 
     def request(self, method, path, body=None, timeout=120):
@@ -79,6 +106,8 @@ class Ollama:
             if response.status != 200 or len(data) > 262144:
                 raise ValueError('invalid_transport')
             return strict_json(data.decode('utf-8'))
+        except http.client.HTTPException:
+            raise ValueError('transport_completion_unknown') from None
         finally:
             connection.close()
 
@@ -86,10 +115,14 @@ class Ollama:
         return self._generate(prompt, timeout)
 
     def generate_structured(self, prompt, timeout):
-        return self._generate(prompt, timeout, format='json')
+        return self._generate(
+            prompt, timeout,
+            format=(self.structured_schema
+                    if self.structured_schema is not None
+                    else 'json'))
 
     def _generate(self, prompt, timeout, **formatting):
-        if self.identity is None:
+        if self.identity is None or self.expected_digest is not None:
             version = self.request('GET', '/api/version', timeout=min(5, timeout))
             tags = self.request('GET', '/api/tags', timeout=min(5, timeout))
             matches = [m for m in tags['models'] if m.get('name') == MODEL
@@ -97,6 +130,8 @@ class Ollama:
             if len(matches) != 1:
                 raise ValueError('local_model_unavailable')
             self.identity = {'version': version.get('version'), 'digest': matches[0]['digest']}
+        if self.expected_digest is not None and self.identity['digest'] != self.expected_digest:
+            raise ValueError('model_identity_mismatch')
         return self.request('POST', '/api/chat', {
             'model': MODEL, 'think': False, 'stream': False,
             'messages': [{'role': 'user', 'content': prompt}],
@@ -143,7 +178,7 @@ def validate(old, new):
 
 
 def git_check(directory, patch, apply=False):
-    command = ['git', '-c', 'core.hooksPath=NUL', '-c', 'core.autocrlf=input', 'apply', '--no-index', '--whitespace=nowarn']
+    command = ['git', '-c', 'core.longpaths=true', '-c', 'core.hooksPath=NUL', '-c', 'core.autocrlf=input', 'apply', '--no-index', '--whitespace=nowarn']
     if not apply:
         command.append('--check')
     result = subprocess.run(command + [str(patch.resolve())], cwd=directory, capture_output=True, timeout=15)
