@@ -135,7 +135,12 @@ class TestStrictJson(unittest.TestCase):
             def run():
                 return subprocess.run([sys.executable, '-I', '-B', str(driver), 'repository'],
                                       capture_output=True, timeout=5)
-            self.assertEqual(run().returncode, 0)
+            first = run()
+            if not sys.platform.startswith('linux'):
+                self.assertNotEqual(first.returncode, 0)
+                self.assertIn(b'assert sys.platform.startswith("linux")', first.stderr)
+                return
+            self.assertEqual(first.returncode, 0, first.stderr)
             path = root / 'tests/test_windknot_runtime.py'
             path.write_text(path.read_text().replace('Windows installer', 'different reason'))
             self.assertNotEqual(run().returncode, 0)

@@ -255,6 +255,16 @@ candidate or evidence blocks status validation. Passing produces
 decision and does not publish or promote anything. A failed or interrupted
 integration is not a pass and can be rerun explicitly.
 
+The trusted integration driver resolves the checkout root before comparing it
+with the resolved import root. The original qualified Issue #13 run retains
+driver SHA-256 `058555837e5d67e6713c45bfe04c0c793db37fd9781d9d1b64f9aecbdfded9f8`;
+the corrected driver's SHA-256 is
+`bd7bb154c77ac6096154a296f72d3f5bbaeac776966c2bdb78ce6e43a534165e`.
+Historical receipts are not rewritten and do not qualify the corrected driver.
+The Linux CI suite uses an independently pinned public Python 3.14 image for
+synthetic Docker fixtures because the Git-equipped qualified image is local-only.
+That test-only substitution does not change a production capability's image pin.
+
 This is a candidate implementation awaiting verification. The older
 continuation instructions below describe the checkpoint's previous blocker;
 they do not authorize a VM, another daemon or an Issue #7 mission.

@@ -20,6 +20,7 @@ from windknot_store import Blocked
 
 class ReliabilityTests(unittest.TestCase):
     def test_integration_environment_uses_exact_pinned_tools(self):
+        import os
         import shutil
         import windknot_verification as verification
         from windknot_store import digest
@@ -28,23 +29,24 @@ class ReliabilityTests(unittest.TestCase):
             docker_dir, scanner_dir = root / 'docker-dir', root / 'scanner-dir'
             docker_dir.mkdir()
             scanner_dir.mkdir()
-            docker, scanner = docker_dir / 'docker', scanner_dir / 'gitleaks'
+            suffix = '.cmd' if os.name == 'nt' else ''
+            docker, scanner = docker_dir / ('docker' + suffix), scanner_dir / ('gitleaks' + suffix)
             for path in (docker, scanner):
                 path.write_text('#!/bin/sh\nexit 0\n')
                 path.chmod(0o700)
             value = {'tools': {name: {'path': str(path), 'sha256': digest(path.read_bytes())}
                                for name, path in (('docker', docker), ('gitleaks', scanner))}}
-            inherited = {'PATH': '/usr/bin:/bin', 'EXAMPLE': 'retained'}
+            inherited = {'PATH': os.defpath, 'EXAMPLE': 'retained'}
             environment = verification.integration_environment(value, inherited)
             self.assertEqual(Path(shutil.which('docker', path=environment['PATH'])), docker)
             self.assertEqual(Path(shutil.which('gitleaks', path=environment['PATH'])), scanner)
             self.assertEqual(environment['EXAMPLE'], 'retained')
-            self.assertEqual(inherited['PATH'], '/usr/bin:/bin')
+            self.assertEqual(inherited['PATH'], os.defpath)
             scanner.write_text('changed')
             with self.assertRaisesRegex(ValueError, 'trusted_tool_missing_or_changed'):
                 verification.integration_environment(value, inherited)
             scanner.write_text('#!/bin/sh\nexit 0\n')
-            collision = docker_dir / 'gitleaks'
+            collision = docker_dir / ('gitleaks' + suffix)
             collision.write_text('#!/bin/sh\nexit 0\n')
             collision.chmod(0o700)
             with self.assertRaisesRegex(ValueError, 'trusted_tool_resolution_changed'):
@@ -240,13 +242,20 @@ class ManagedConsumerCliTests(unittest.TestCase):
     def test_enrollment_proposal_is_read_only_and_rejects_stale_identity(self):
         import windknot_verification as verification
         from windknot_store import git
+        if sys.platform == 'win32':
+            from types import SimpleNamespace
+            self.enterContext(patch.dict(sys.modules, {'pwd': SimpleNamespace(
+                getpwuid=lambda uid: SimpleNamespace(pw_name='synthetic-owner'))}))
+            self.enterContext(patch.object(verification.os, 'getuid', return_value=1234, create=True))
+            self.enterContext(patch.object(verification.os, 'geteuid', return_value=1234, create=True))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'consumer'
             root.mkdir()
             subprocess.run(['git', 'init', '-q', str(root)], check=True)
-            (root / 'example.py').write_text('def f():\n    return 1\n')
+            git(root, 'config', 'core.autocrlf', 'false')
+            (root / 'example.py').write_bytes(b'def f():\n    return 1\n')
             (root / 'scripts').mkdir()
-            (root / 'scripts/other.py').write_text('def f():\n    return 1\n')
+            (root / 'scripts/other.py').write_bytes(b'def f():\n    return 1\n')
             (root / 'tests').mkdir()
             (root / 'tests/test_existing.py').write_text('import unittest\n')
             git(root, 'add', 'example.py', 'scripts/other.py', 'tests/test_existing.py')

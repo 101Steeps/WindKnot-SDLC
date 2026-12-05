@@ -17,3 +17,40 @@ jobs:
         with:
           python-version: '3.14'
       - run: python -B -m unittest discover -s tests
+
+  linux-headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14'
+      - name: Prepare pinned synthetic verifier images
+        run: |
+          docker pull --platform linux/amd64 python@sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285
+          docker pull --platform linux/amd64 python@sha256:080b4f1282edb604b21e61dfca35d1d215ed6cd1c17de27ccfc34e6fadc4ee49
+          PY311_REF=python@sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285
+          PY314_REF=python@sha256:080b4f1282edb604b21e61dfca35d1d215ed6cd1c17de27ccfc34e6fadc4ee49
+          test "$(docker image inspect "$PY311_REF" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          test "$(docker image inspect "$PY314_REF" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          PY311_ID=$(docker image inspect "$PY311_REF" --format '{{.Id}}')
+          PY314_ID=$(docker image inspect "$PY314_REF" --format '{{.Id}}')
+          case "$PY311_ID" in sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285|sha256:9d7e0f964ba1348eed5805424131844dd261277ec623f70cf9adbebcf3e08cac) ;; *) exit 1;; esac
+          case "$PY314_ID" in sha256:080b4f1282edb604b21e61dfca35d1d215ed6cd1c17de27ccfc34e6fadc4ee49|sha256:4b74c6e5e78ddbfdaa81ef4dd02520c3c5b727309a2fbe2af73584ab933d0173) ;; *) exit 1;; esac
+          echo "WINDKNOT_CI_PY311_ID=$PY311_ID" >> "$GITHUB_ENV"
+          echo "WINDKNOT_CI_PY314_ID=$PY314_ID" >> "$GITHUB_ENV"
+      - name: Install pinned Gitleaks
+        run: |
+          curl --fail --silent --show-error --location https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo '79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  '"$RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/windknot-tools"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/windknot-tools" gitleaks
+          echo "$RUNNER_TEMP/windknot-tools" >> "$GITHUB_PATH"
+      - name: Run full Linux suite with real Docker
+        env:
+          WINDKNOT_DOCKER_SLICE: '1'
+          WINDKNOT_CI_PY314_FIXTURE: '1'
+        run: python -B -m unittest discover -s tests -v

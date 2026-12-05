@@ -72,6 +72,23 @@ class ScriptedReviewer:
                      'explicit trusted host real-Docker slice')
 class DeliveryIntegrationTests(unittest.TestCase):
     def setUp(self):
+        if os.environ.get('WINDKNOT_CI_PY314_FIXTURE') == '1':
+            # The qualified Git-equipped image is local-only. CI exercises the
+            # synthetic fixtures with the pinned public images. Classic and
+            # containerd image stores report config or manifest IDs respectively.
+            # Production profiles retain their original pinned identities.
+            fixtures = {
+                'IMAGE': ('WINDKNOT_CI_PY311_ID', {
+                    'sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285',
+                    'sha256:9d7e0f964ba1348eed5805424131844dd261277ec623f70cf9adbebcf3e08cac'}),
+                'PY314_REPOSITORY_IMAGE': ('WINDKNOT_CI_PY314_ID', {
+                    'sha256:080b4f1282edb604b21e61dfca35d1d215ed6cd1c17de27ccfc34e6fadc4ee49',
+                    'sha256:4b74c6e5e78ddbfdaa81ef4dd02520c3c5b727309a2fbe2af73584ab933d0173'}),
+            }
+            for attribute, (key, allowed) in fixtures.items():
+                identity = os.environ.get(key)
+                self.assertIn(identity, allowed)
+                self.enterContext(patch.object(consumer, attribute, identity))
         evidence = os.environ.get('WINDKNOT_SLICE_EVIDENCE')
         if evidence:
             import uuid

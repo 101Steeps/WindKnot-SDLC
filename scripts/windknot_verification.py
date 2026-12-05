@@ -1208,7 +1208,7 @@ def external_resume(run, fingerprint):
 
 TRUSTED_INTEGRATION_DRIVER = r'''import json,os,pathlib,sys,unittest
 assert sys.version_info[:2] == (3, 14)
-root = pathlib.Path.cwd()
+root = pathlib.Path.cwd().resolve()
 sys.path.insert(0, str(root))
 config = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
 import_root = (root / config['import_root']).resolve()
