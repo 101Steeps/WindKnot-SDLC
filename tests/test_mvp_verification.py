@@ -1,0 +1,762 @@
+"""Offline slice tests. Live inference is never used."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import lite_mission as lite
+import lite_opencode_consumer as consumer
+import windknot_verification as delivery
+from windknot_store import atomic_json, digest, git
+
+ENGINEER = 'a' * 64
+REVIEWER = 'b' * 64
+
+
+class ScriptedEngineer:
+    identity = {'digest': ENGINEER}
+
+    def __init__(self, replacements, path='example.py'):
+        self.replacements = iter(replacements)
+        self.calls = 0
+        self.path = path
+        self.prompts = []
+
+    def generate(self, prompt, timeout):
+        self.calls += 1
+        self.prompts.append(prompt)
+        task = json.loads(prompt.splitlines()[-1])['task']
+        old, new = next(self.replacements)
+        edit = {'path': self.path, 'operation': 'replace', 'old': old, 'new': new}
+        if 'the harness resolves the function boundaries' in prompt:
+            edit = {'path': self.path, 'operation': 'replace',
+                    'new': 'def select(values):\n    return ' + new + '\n'}
+        content = {'task_id': task['id'], 'status': 'proposal',
+                   'edits': [edit]}
+        return {'model': lite.MODEL, 'done': True, 'done_reason': 'stop',
+                'message': {'content': json.dumps(content)},
+                'prompt_eval_count': 10, 'eval_count': 10}
+
+    generate_structured = generate
+
+
+class ScriptedReviewer:
+    identity = {'digest': REVIEWER}
+
+    def __init__(self, reject_first=False, path='example.py'):
+        self.reject_first = reject_first
+        self.path = path
+        self.calls = 0
+
+    def generate_structured(self, prompt, timeout):
+        self.calls += 1
+        candidate = json.loads(prompt)['candidate_sha256']
+        findings = []
+        if self.reject_first and self.calls == 1:
+            findings = [{'id': 'truncated-output', 'path': self.path, 'symbol': 'select',
+                         'detail': 'Remove the two-element output limit. Preserve all nonmissing values.'}]
+        verdict = {'candidate_sha256': candidate,
+                   'verdict': 'reject' if findings else 'accept', 'findings': findings}
+        return {'model': lite.MODEL, 'done': True, 'done_reason': 'stop',
+                'message': {'content': json.dumps(verdict)},
+                'prompt_eval_count': 10, 'eval_count': 10}
+
+
+@unittest.skipUnless(os.environ.get('WINDKNOT_DOCKER_SLICE') == '1',
+                     'explicit trusted host real-Docker slice')
+class DeliveryIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        if os.environ.get('WINDKNOT_CI_PY314_FIXTURE') == '1':
+            # The qualified Git-equipped image is local-only. CI exercises the
+            # synthetic fixtures with the pinned public images. Classic and
+            # containerd image stores report config or manifest IDs respectively.
+            # Production profiles retain their original pinned identities.
+            fixtures = {
+                'IMAGE': ('WINDKNOT_CI_PY311_ID', {
+                    'sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285',
+                    'sha256:9d7e0f964ba1348eed5805424131844dd261277ec623f70cf9adbebcf3e08cac'}),
+                'PY314_REPOSITORY_IMAGE': ('WINDKNOT_CI_PY314_ID', {
+                    'sha256:080b4f1282edb604b21e61dfca35d1d215ed6cd1c17de27ccfc34e6fadc4ee49',
+                    'sha256:4b74c6e5e78ddbfdaa81ef4dd02520c3c5b727309a2fbe2af73584ab933d0173'}),
+            }
+            for attribute, (key, allowed) in fixtures.items():
+                identity = os.environ.get(key)
+                self.assertIn(identity, allowed)
+                self.enterContext(patch.object(consumer, attribute, identity))
+        evidence = os.environ.get('WINDKNOT_SLICE_EVIDENCE')
+        if evidence:
+            import uuid
+            parent = consumer.safe(Path(evidence))
+            label = digest(self._testMethodName.encode())[:12] + '-' + uuid.uuid4().hex[:8]
+            self.base = parent / label
+            self.base.mkdir(parents=True)
+            atomic_json(self.base / 'fixture.json', {'test': self._testMethodName,
+                                                    'provenance': 'scripted synthetic fixture'})
+        else:
+            self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = self.base / 'managed'
+        self.home.mkdir()
+        self.root = self.base / 'consumer'
+        (self.root / 'tests').mkdir(parents=True)
+        self.old = '[value for value in values if value]'
+        self.good = '[value for value in values if value is not None]'
+        (self.root / 'example.py').write_text('def select(values):\n    return ' + self.old + '\n')
+        (self.root / 'tests/test_existing.py').write_text(
+            'import unittest\nfrom example import select\n'
+            'class Contract(unittest.TestCase):\n'
+            '    def test_existing(self):\n        self.assertEqual(select([3,3]), [3,3])\n')
+        subprocess.run(['git', 'init', str(self.root)], capture_output=True, check=True)
+        git(self.root, 'add', '--all')
+        git(self.root, '-c', 'user.name=Synthetic Fixture', '-c', 'user.email=fixture@example.test',
+            '-c', 'core.hooksPath=NUL', '-c', 'commit.gpgSign=false',
+            'commit', '-qm', 'Synthetic baseline')
+        baseline = git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        self.url = 'https://github.com/example/fixture/issues/7'
+        self.requirement = {'title': 'Preserve every nonmissing value',
+                            'body': 'Omit only None. Preserve zeros, order and duplicates.'}
+        self.enterContext(patch.object(delivery.github, 'fetch_issue', return_value=self.requirement))
+        spec = {'source': 'example.py', 'symbol': 'select', 'test': 'tests/test_regression.py',
+                'context': [], 'selector': 'literal_unittest', 'requirement': self.requirement['body'],
+                'test_requirement': 'Assert that zero is retained and None omitted.',
+                'attempts_per_task': 2, 'import_root': '.', 'module': 'example',
+                'regression': {'args': [[0, None, 1]], 'baseline': [1], 'expected': [0, 1]},
+                'compatibility': [{'args': [[]], 'expected': []},
+                                  {'args': [[3, 3]], 'expected': [3, 3]},
+                                  {'args': [[0]], 'expected': [0]}]}
+        documents = {
+            'github': {'version': 1, 'repositories': {'example/fixture': {
+                'repository': 'fixture', 'issues': {'7': {
+                    'scopes': ['select-values'],
+                    'requirements_sha256': digest(consumer.encode(self.requirement))}}}}},
+            'roots': {'fixture': str(self.root)},
+            'policies': {'version': 1, 'repositories': {'fixture': {
+                'approval': 'synthetic-owner', 'scopes': {'select-values': spec}}}},
+        }
+        self.value = {'version': 1, 'runtime': 'synthetic-runtime',
+                      'baseline': baseline, 'engineer_digest': ENGINEER, 'registries': {},
+                      'allow_local_commit': True,
+                      'author': {'name': 'Synthetic Delivery', 'email': 'delivery@example.test'},
+                      'baseline_inventory_sha256': digest(consumer.encode(
+                          {p: digest(b) for p, b in delivery.repository_files(self.root, baseline).items()})),
+                      'verification': {'kind': 'python311-unittest', 'image': consumer.IMAGE,
+                                       'driver_sha256': digest(delivery.REPOSITORY_DRIVER),
+                                       'expected_tests': 2}}
+        for key, data in documents.items():
+            path = self.home / (key + '.json')
+            atomic_json(path, data)
+            self.value['registries'][key] = {'path': str(path), 'sha256': digest(path.read_bytes())}
+        qualified = self.home / 'review-qualified.json'
+        atomic_json(qualified, {'digest': REVIEWER, 'role': 'independent-review',
+                                'seeded_defects': 'pass', 'false_positives': 'pass'})
+        self.value['review'] = {'digest': REVIEWER, 'fresh_context': True,
+                               'qualification': str(qualified),
+                               'qualification_sha256': digest(qualified.read_bytes())}
+        self.value['tools'] = {}
+        for name in ('docker', 'gitleaks'):
+            path = Path(shutil.which(name)).resolve()
+            self.value['tools'][name] = {'path': str(path), 'sha256': digest(path.read_bytes())}
+        self.value['tools']['docker']['endpoint'] = (
+            'npipe:////./pipe/dockerDesktopLinuxEngine' if os.name == 'nt'
+            else 'unix:///var/run/docker.sock')
+        self.approve()
+
+    def approve(self):
+        path = self.home / 'consumer.json'
+        atomic_json(path, self.value)
+        atomic_json(self.home / 'policy.json', {'consumer_sha256': digest(path.read_bytes())})
+
+    def execute(self, steps, reject_first=False):
+        engineer = ScriptedEngineer(steps)
+        reviewer = ScriptedReviewer(reject_first)
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        result = delivery.progress_issue(run, engineer, reviewer)
+        return result, run, engineer, reviewer
+
+    def assert_delivered(self, result, run):
+        self.assertEqual(result['status'], 'READY_FOR_INTEGRATION', result.get('reason'))
+        self.assertEqual(run.status(), result)
+        self.assertEqual(git(Path(result['worktree']), 'rev-parse', 'HEAD').decode().strip(),
+                         result['commit'])
+        self.assertEqual(git(self.root, 'rev-parse', 'HEAD').decode().strip(), self.value['baseline'])
+
+    def cloud_pending(self):
+        self.value['review'] = {'kind': 'cloud', 'provider': 'codex', 'fresh_context': True,
+                                'disclosure': 'approved_issue_scope_candidate_and_verification'}
+        self.approve()
+        engineer, reviewer = ScriptedEngineer([(self.old, self.good)]), ScriptedReviewer()
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        state = delivery.progress_issue(run, engineer, reviewer)
+        self.assertEqual(state['status'], 'AWAITING_CLOUD_REVIEW', state.get('reason'))
+        self.assertEqual((engineer.calls, reviewer.calls), (1, 0))
+        request, request_hash = delivery.document(run.directory / 'cloud-review-request.json')
+        report = {'schema': 1, 'request_sha256': request_hash,
+                  'candidate_sha256': request['candidate_sha256'],
+                  'capability_sha256': request['capability_sha256'],
+                  'requirements_sha256': request['requirements_sha256'],
+                  'verification_sha256': digest(delivery.encode(request['verification'])),
+                  'reviewer': {'provider': 'codex', 'identity': '/root/independent_fixture',
+                               'model_identifier': None, 'fresh_context': True},
+                  'usage': {'input_tokens': None, 'output_tokens': None},
+                  'verdict': 'accept', 'summary': 'Reviewed the exact candidate.', 'findings': []}
+        return run, state, report, engineer, reviewer
+
+    def test_cloud_first_requires_bound_independent_review_before_delivery(self):
+        run, state, report, engineer, reviewer = self.cloud_pending()
+        self.assertFalse((self.home / 'worktrees').exists())
+        path = self.base / 'cloud-review.json'
+        with self.assertRaises(FileNotFoundError):
+            delivery.submit_cloud_review(run, path)
+        for field in ('request_sha256', 'candidate_sha256', 'capability_sha256',
+                      'requirements_sha256', 'verification_sha256'):
+            with self.subTest(field=field):
+                atomic_json(path, {**report, field: '0' * 64})
+                with self.assertRaisesRegex(ValueError, 'cloud_review_binding_changed'):
+                    delivery.submit_cloud_review(run, path)
+        atomic_json(path, {**report, 'reviewer': {**report['reviewer'], 'fresh_context': False}})
+        with self.assertRaisesRegex(ValueError, 'invalid_cloud_reviewer'):
+            delivery.submit_cloud_review(run, path)
+        atomic_json(path, {**report, 'reviewer': {**report['reviewer'], 'identity': 'unknown'}})
+        with self.assertRaisesRegex(ValueError, 'invalid_cloud_reviewer'):
+            delivery.submit_cloud_review(run, path)
+        atomic_json(path, {**report, 'usage': {'input_tokens': -1, 'output_tokens': None}})
+        with self.assertRaisesRegex(ValueError, 'invalid_cloud_review_usage'):
+            delivery.submit_cloud_review(run, path)
+        request_path = run.directory / 'cloud-review-request.json'
+        original = request_path.read_bytes()
+        request_path.write_bytes(original + b' ')
+        atomic_json(path, report)
+        with self.assertRaisesRegex(ValueError, 'cloud_review_binding_changed'):
+            delivery.submit_cloud_review(run, path)
+        request_path.write_bytes(original)
+        source = self.root / 'example.py'
+        source_bytes = source.read_bytes()
+        source.write_bytes(source_bytes + b'\n# drift\n')
+        with self.assertRaisesRegex(ValueError, 'consumer_baseline_dirty'):
+            delivery.submit_cloud_review(run, path)
+        source.write_bytes(source_bytes)
+        candidate_path = (self.home / 'state/lite' / state['provenance_run'] / 'scratch/example.py')
+        candidate_bytes = candidate_path.read_bytes()
+        candidate_path.write_bytes(candidate_bytes + b'\n# tampered\n')
+        with self.assertRaises((ValueError, delivery.Blocked)):
+            delivery.submit_cloud_review(run, path)
+        candidate_path.write_bytes(candidate_bytes)
+        result = delivery.submit_cloud_review(run, path)
+        self.assert_delivered(result, run)
+        self.assertEqual((engineer.calls, reviewer.calls), (1, 0))
+        response = run.directory / 'cloud-review-response.json'
+        response.write_bytes(response.read_bytes() + b' ')
+        with self.assertRaisesRegex(ValueError, 'cloud_review_binding_changed'):
+            run.status()
+
+    def test_cloud_rejection_stops_without_repair(self):
+        run, _, report, engineer, reviewer = self.cloud_pending()
+        report.update(verdict='reject', findings=[{'id': 'defect', 'detail': 'A material issue.'}])
+        path = self.base / 'cloud-reject.json'
+        atomic_json(path, report)
+        result = delivery.submit_cloud_review(run, path)
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['reason'], 'cloud_review_rejected')
+        self.assertEqual((engineer.calls, reviewer.calls), (1, 0))
+        self.assertFalse((self.home / 'worktrees').exists())
+
+    def test_cloud_acceptance_recovers_after_interrupted_commit_preparation(self):
+        run, _, report, engineer, reviewer = self.cloud_pending()
+        path = self.base / 'cloud-accept.json'
+        atomic_json(path, report)
+        with patch.object(delivery, 'materialize_and_commit', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                delivery.submit_cloud_review(run, path)
+        self.assertEqual(run.status()['status'], 'cloud_review_accepted')
+        result = delivery.progress_issue(run, engineer, reviewer)
+        self.assert_delivered(result, run)
+        self.assertEqual((engineer.calls, reviewer.calls), (1, 0))
+
+    def test_real_docker_git_delivery_and_repeat_status(self):
+        result, run, engineer, reviewer = self.execute([(self.old, self.good)])
+        self.assert_delivered(result, run)
+        again = delivery.progress_issue(run, engineer, reviewer)
+        self.assertEqual(result, again)
+        self.assertEqual((engineer.calls, reviewer.calls), (1, 1))
+
+    def test_local_contract_uses_same_delivery_and_rejects_changed_bytes(self):
+        contract = self.base / 'local-requirement.json'
+        atomic_json(contract, self.requirement)
+        binding = delivery.local_requirement(contract)
+        identity, _ = delivery.github.issue_identity(binding['url'])
+        registry_path = Path(self.value['registries']['github']['path'])
+        registry = json.loads(registry_path.read_text())
+        registry['repositories'][identity] = registry['repositories'].pop('example/fixture')
+        issues = registry['repositories'][identity]['issues']
+        issues['1'] = issues.pop('7')
+        atomic_json(registry_path, registry)
+        self.value['registries']['github']['sha256'] = digest(registry_path.read_bytes())
+        self.value['local_requirement'] = {'path': str(contract), 'sha256': binding['sha256']}
+        self.url = binding['url']
+        self.approve()
+        result, run, _, _ = self.execute([(self.old, self.good)])
+        self.assert_delivered(result, run)
+        contract.write_bytes(contract.read_bytes() + b' ')
+        with self.assertRaisesRegex(ValueError, 'local_requirement_changed'):
+            delivery.progress_issue(run, ScriptedEngineer([]), ScriptedReviewer())
+
+    def test_nested_import_root_delivery_uses_bound_verifier(self):
+        self._nested_delivery(False)
+
+    def test_python314_exact_inventory_delivery(self):
+        self._nested_delivery(True)
+
+    def test_python314_skip_blocks_before_inference(self):
+        self._nested_delivery(True, 'skip')
+
+    def test_python314_inventory_change_blocks_before_inference(self):
+        self._nested_delivery(True, 'inventory')
+
+    def test_python314_linux_windows_skips_delivery(self):
+        self._nested_delivery(True, windows_skips=True)
+
+    def test_python314_linux_windows_skips_do_not_allow_other_skips(self):
+        self._nested_delivery(True, 'skip', windows_skips=True)
+
+    def test_scoped_delivery_then_trusted_integration(self):
+        self._nested_delivery(True, windows_skips=True, scoped=True)
+
+    def test_scoped_review_rejection_stops_before_repair(self):
+        self._nested_delivery(True, windows_skips=True, scoped=True, reject_review=True)
+
+    def test_cloud_first_scoped_then_trusted_integration(self):
+        self._nested_delivery(True, windows_skips=True, scoped=True, cloud=True)
+
+    def _nested_delivery(self, py314, preflight_failure=None, windows_skips=False, scoped=False, reject_review=False, cloud=False):
+        (self.root / 'scripts').mkdir()
+        git(self.root, 'mv', 'example.py', 'scripts/example.py')
+        if preflight_failure == 'skip':
+            existing_test = self.root / 'tests/test_existing.py'
+            existing_test.write_text(existing_test.read_text().replace(
+                '    def test_existing', '    @unittest.skip("not approved")\n    def test_existing'))
+            git(self.root, 'add', 'tests/test_existing.py')
+        if windows_skips:
+            (self.root / 'tests/test_windknot_runtime.py').write_text(
+                'import unittest\nclass RuntimeTests(unittest.TestCase):\n'
+                '    @unittest.skip("Windows installer")\n'
+                '    def test_install_and_run_from_unrelated_powershell_directory(self):\n        pass\n')
+            (self.root / 'tests/test_windknot_opencode_v2.py').write_text(
+                'import unittest\nclass OpenCodeStartupTests(unittest.TestCase):\n'
+                '    @unittest.skip("enable explicitly with WINDKNOT_LIVE_OPENCODE=1")\n'
+                '    def test_live_opencode_connects_to_its_lite_backend(self):\n        pass\n')
+            git(self.root, 'add', 'tests/test_windknot_runtime.py', 'tests/test_windknot_opencode_v2.py')
+        if cloud and scoped:
+            (self.root / 'tests/test_tool_path.py').write_text(
+                'import shutil, unittest\nclass ToolPath(unittest.TestCase):\n'
+                '    def test_pinned_scanner(self):\n'
+                f'        self.assertEqual(shutil.which("gitleaks"), {self.value["tools"]["gitleaks"]["path"]!r})\n')
+            git(self.root, 'add', 'tests/test_tool_path.py')
+        source_path = self.root / 'scripts/example.py'
+        source_path.write_text('import context\n' + source_path.read_text())
+        dependency = self.root / 'scripts/context.py'
+        dependency.write_text('CONTEXT_SENTINEL = 123\n' + '# filler\n' * 5000)
+        git(self.root, 'add', 'scripts/context.py', 'scripts/example.py')
+        git(self.root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+            '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null',
+            'commit', '-qm', 'nested fixture')
+        baseline = git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        self.value['baseline'] = baseline
+        self.value['baseline_inventory_sha256'] = digest(consumer.encode({
+            p: digest(b) for p, b in delivery.repository_files(self.root, baseline).items()}))
+        policies_path = Path(self.value['registries']['policies']['path'])
+        policies = json.loads(policies_path.read_text())
+        scope = policies['repositories']['fixture']['scopes']['select-values']
+        scope.update(source='scripts/example.py', import_root='scripts',
+                     runtime_dependencies=['scripts/context.py'])
+        atomic_json(policies_path, policies)
+        self.value['registries']['policies']['sha256'] = digest(policies_path.read_bytes())
+        self.value['verification'].update(kind='python311-unittest-nested', import_root='scripts',
+            module='example', source='scripts/example.py',
+            driver_sha256=digest(delivery.NESTED_REPOSITORY_DRIVER))
+        if py314:
+            regression_id = 'test_regression.ApprovedRegression.test_approved_behavior'
+            self.value['verification'].update(kind='python314-unittest-nested',
+                image=consumer.PY314_REPOSITORY_IMAGE, driver_sha256=digest(delivery.PY314_REPOSITORY_DRIVER),
+                inventory_driver_sha256=digest(delivery.PY314_INVENTORY_DRIVER),
+                test_ids=['test_existing.Contract.test_existing', regression_id],
+                regression_test_id=regression_id)
+            if windows_skips:
+                self.value['verification'].update(kind='python314-unittest-nested-linux-windows-skips',
+                    driver_sha256=digest(delivery.PY314_WINDOWS_REPOSITORY_DRIVER),
+                    inventory_driver_sha256=digest(delivery.PY314_WINDOWS_INVENTORY_DRIVER),
+                    expected_tests=4, allowed_skips=dict(delivery.LINUX_WINDOWS_SKIPS),
+                    test_ids=sorted([*self.value['verification']['test_ids'], *delivery.LINUX_WINDOWS_SKIPS]))
+            if scoped:
+                self.value['verification'].update(kind='python314-unittest-scoped',
+                    driver_sha256=digest(delivery.PY314_REPOSITORY_DRIVER),
+                    inventory_driver_sha256=digest(delivery.PY314_INVENTORY_DRIVER),
+                    integration_authority='trusted-local-operator-host-docker',
+                    symbol_replacement=True, review_on_reject='stop')
+                if cloud:
+                    self.value['verification']['test_ids'] = sorted([
+                        *self.value['verification']['test_ids'], 'test_tool_path.ToolPath.test_pinned_scanner'])
+                    self.value['verification']['expected_tests'] += 1
+            if preflight_failure == 'inventory':
+                self.value['verification']['test_ids'][0] = 'test_existing.Contract.test_missing'
+        self.value['verification']['import_root'] = 'other'
+        self.approve()
+        blocked = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        with self.assertRaisesRegex(ValueError, 'nested_verifier_not_approved'):
+            delivery.progress_issue(blocked, ScriptedEngineer([]), ScriptedReviewer())
+        self.value['verification']['import_root'] = 'scripts'
+        if cloud:
+            self.value['review'] = {'kind': 'cloud', 'provider': 'codex', 'fresh_context': True,
+                                    'disclosure': 'approved_issue_scope_candidate_and_verification'}
+        self.approve()
+        with delivery.configuration(self.home, self.value):
+            original = dependency.read_bytes()
+            dependency.write_bytes(original + b'# modified\n')
+            with self.assertRaisesRegex(ValueError, 'runtime_dependency_changed'):
+                delivery.policy.context('fixture', 'select-values')
+            dependency.write_bytes(original)
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        engineer = ScriptedEngineer([(self.old, self.good)], 'scripts/example.py')
+        if preflight_failure:
+            reason = ('required_tests_skipped_before_inference' if preflight_failure == 'skip'
+                      else 'test_inventory_preflight_failed')
+            with self.assertRaisesRegex(ValueError, reason):
+                delivery.progress_issue(run, engineer, ScriptedReviewer())
+            self.assertEqual(engineer.calls, 0)
+            return
+        reviewer = ScriptedReviewer(reject_first=reject_review, path='scripts/example.py')
+        outcome = delivery.progress_issue(run, engineer, reviewer)
+        if cloud:
+            self.assertEqual(outcome['status'], 'AWAITING_CLOUD_REVIEW', outcome.get('reason'))
+            self.assertEqual(reviewer.calls, 0)
+            request, request_hash = delivery.document(run.directory / 'cloud-review-request.json')
+            report = {'schema': 1, 'request_sha256': request_hash,
+                      'candidate_sha256': request['candidate_sha256'],
+                      'capability_sha256': request['capability_sha256'],
+                      'requirements_sha256': request['requirements_sha256'],
+                      'verification_sha256': digest(delivery.encode(request['verification'])),
+                      'reviewer': {'provider': 'codex', 'identity': '/root/independent_fixture',
+                                   'model_identifier': 'fixture-model', 'fresh_context': True},
+                      'usage': {'input_tokens': 12, 'output_tokens': 5},
+                      'verdict': 'accept', 'summary': 'Independent fixture review.', 'findings': []}
+            report_path = self.base / 'cloud-scoped-review.json'
+            atomic_json(report_path, report)
+            outcome = delivery.submit_cloud_review(run, report_path)
+        if reject_review:
+            self.assertEqual(outcome['status'], 'BLOCKED')
+            self.assertEqual(outcome['reason'], 'review_adjudication_required')
+            self.assertEqual((engineer.calls, reviewer.calls), (1, 1))
+            self.assertEqual(outcome['candidate_sha256'], outcome['verification']['candidate_sha256'])
+            self.assertEqual(outcome['review']['candidate_sha256'], outcome['candidate_sha256'])
+            self.assertFalse((run.directory / 'review-repair-contract.json').exists())
+            self.assertFalse((self.home / 'worktrees').exists())
+            original_state = (run.directory / 'state.json').read_bytes()
+            original_review = (run.directory / 'review-0.json').read_bytes()
+            report = self.base / 'external-review.md'
+            report.write_text('Verdict: ACCEPT\n/root/independent_review\n'
+                              'exact model identifier unavailable\n' + outcome['candidate_sha256'])
+            runtime_identity = {'commit': 'a' * 40, 'source_sha256': 'c' * 64}
+            with patch.object(delivery.Store, 'load', return_value=(runtime_identity, lite.ROOT)):
+                proposal = delivery.external_proposal(run, 'a' * 40, report)
+                with self.assertRaisesRegex(ValueError, 'owner_approval_denied'):
+                    delivery.external_approve(delivery.IssueRun(self.home, self.url, 'synthetic-runtime'),
+                                              proposal, lambda _: False)
+                changed = report.read_bytes()
+                report.write_bytes(changed + b'changed')
+                with self.assertRaisesRegex(ValueError, 'external_proposal_changed'):
+                    delivery.external_approve(delivery.IssueRun(self.home, self.url, 'synthetic-runtime'),
+                                              proposal, lambda _: True)
+                report.write_bytes(changed)
+                state_path = self.home / 'state/issues' / run.key / 'state.json'
+                state_path.write_bytes(original_state + b' ')
+                changed_state = delivery.external_proposal(run, 'a' * 40, report)
+                self.assertNotEqual(changed_state['original_state_sha256'], proposal['original_state_sha256'])
+                state_path.write_bytes(original_state)
+                candidate_path = (self.home / 'state/lite' / outcome['provenance_run'] /
+                                  'scratch/scripts/example.py')
+                candidate_bytes = candidate_path.read_bytes()
+                candidate_path.write_bytes(candidate_bytes + b'\n# changed\n')
+                with self.assertRaises((ValueError, delivery.Blocked)):
+                    delivery.external_proposal(run, 'a' * 40, report)
+                candidate_path.write_bytes(candidate_bytes)
+                fingerprint = delivery.external_approve(run, proposal, lambda _: True)
+                continuation = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+                original_review_path = self.home / 'state/issues' / run.key / 'review-0.json'
+                original_review_path.write_bytes(original_review + b' ')
+                with self.assertRaisesRegex(ValueError, 'original_review_changed'):
+                    delivery.external_resume(delivery.IssueRun(self.home, self.url, 'synthetic-runtime'), fingerprint)
+                original_review_path.write_bytes(original_review)
+                result = delivery.external_resume(continuation, fingerprint)
+                self.assertEqual(result['status'], 'SCOPED_VERIFIED')
+                self.assertEqual((engineer.calls, reviewer.calls), (1, 1))
+                self.assertEqual((self.home / 'state/issues' / run.key / 'state.json').read_bytes(), original_state)
+                self.assertEqual((self.home / 'state/issues' / run.key / 'review-0.json').read_bytes(), original_review)
+                result = delivery.trusted_integration(continuation)
+                self.assertEqual(result['status'], 'READY_FOR_INTEGRATION')
+                saved = report.read_bytes()
+                report.write_bytes(saved + b' changed')
+                with self.assertRaisesRegex(ValueError, 'external_review_changed'):
+                    continuation.status()
+                report.write_bytes(saved)
+            return
+        if scoped:
+            self.assertEqual(outcome['status'], 'SCOPED_VERIFIED', outcome.get('reason'))
+            self.assertEqual(run.status(), outcome)
+            self.assertEqual(outcome['verification']['qualification'], 'scoped')
+            if cloud:
+                with patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
+                    outcome = delivery.trusted_integration(run)
+            else:
+                outcome = delivery.trusted_integration(run)
+            self.assert_delivered(outcome, run)
+            output = run.directory / 'integration.stdout'
+            saved = output.read_bytes()
+            output.write_bytes(saved + b'tampered')
+            with self.assertRaisesRegex(ValueError, 'integration_evidence_changed'):
+                run.status()
+            output.write_bytes(saved)
+        else:
+            self.assert_delivered(outcome, run)
+        self.assertNotIn('CONTEXT_SENTINEL', engineer.prompts[0])
+        self.assertIn('def select(values)', engineer.prompts[0])
+        dependency.write_bytes(dependency.read_bytes() + b'# changed after delivery\n')
+        with self.assertRaisesRegex(ValueError, 'stale_execution_evidence'):
+            run.status()
+
+    def test_executable_repair_preserves_budget_and_delivers(self):
+        wrong = '[value for value in values if value != 0 and value is not None]'
+        result, run, engineer, reviewer = self.execute([(self.old, wrong), (wrong, self.good)])
+        self.assert_delivered(result, run)
+        self.assertEqual(engineer.calls, 2)
+
+    def test_review_repair_rechecks_and_rereviews(self):
+        wrong = self.good + '[:2]'
+        result, run, engineer, reviewer = self.execute([(self.old, wrong), (wrong, self.good)], True)
+        self.assert_delivered(result, run)
+        self.assertEqual((engineer.calls, reviewer.calls), (2, 2))
+
+    def test_unavailable_windows_verifier_dispatches_nothing(self):
+        self.value['verification']['kind'] = 'windows-python314'
+        self.approve()
+        engineer = ScriptedEngineer([])
+        reviewer = ScriptedReviewer()
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        with self.assertRaisesRegex(ValueError, 'repository_verifier_unavailable'):
+            delivery.progress_issue(run, engineer, reviewer)
+        self.assertEqual((engineer.calls, reviewer.calls), (0, 0))
+        self.assertFalse(run.directory.exists())
+
+    def test_changed_requirements_dispatch_nothing(self):
+        engineer = ScriptedEngineer([])
+        reviewer = ScriptedReviewer()
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        with patch.object(delivery.github, 'fetch_issue', return_value={'title': 'Changed', 'body': ''}):
+            with self.assertRaisesRegex(ValueError, 'requirements_changed'):
+                delivery.progress_issue(run, engineer, reviewer)
+        self.assertFalse(run.directory.exists())
+        self.assertEqual(engineer.calls, 0)
+
+    def test_stale_review_blocks_delivery(self):
+        original = ScriptedReviewer.generate_structured
+        def stale(reviewer, prompt, timeout):
+            result = original(reviewer, prompt, timeout)
+            verdict = json.loads(result['message']['content'])
+            verdict['candidate_sha256'] = 'f' * 64
+            result['message']['content'] = json.dumps(verdict)
+            return result
+        with patch.object(ScriptedReviewer, 'generate_structured', stale):
+            result, run, engineer, reviewer = self.execute([(self.old, self.good)])
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['reason'], 'invalid_review')
+        self.assertFalse((self.home / 'worktrees').exists())
+
+    def test_review_evidence_tampering_invalidates_status(self):
+        result, run, _, _ = self.execute([(self.old, self.good)])
+        self.assert_delivered(result, run)
+        atomic_json(run.directory / result['review_record'], {})
+        with self.assertRaisesRegex(ValueError, 'delivery_evidence_changed'):
+            run.status()
+
+    def test_required_repository_skip_blocks_commit(self):
+        (self.root / 'tests/test_skip.py').write_text(
+            'import unittest\nclass Unsupported(unittest.TestCase):\n'
+            '    @unittest.skip("synthetic mandatory skip")\n'
+            '    def test_required(self):\n        pass\n')
+        git(self.root, 'add', '--all')
+        git(self.root, '-c', 'user.name=Synthetic Fixture', '-c', 'user.email=fixture@example.test',
+            '-c', 'core.hooksPath=NUL', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Synthetic skip')
+        self.value['baseline'] = git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        self.value['baseline_inventory_sha256'] = digest(consumer.encode({
+            p: digest(b) for p, b in delivery.repository_files(self.root, self.value['baseline']).items()}))
+        self.value['verification']['expected_tests'] = 3
+        self.approve()
+        result, _, _, reviewer = self.execute([(self.old, self.good)])
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['reason'], 'ordinary_repository_check_failed')
+        self.assertEqual(reviewer.calls, 0)
+
+    def test_interrupted_commit_is_reconciled_without_model_or_second_commit(self):
+        original = delivery.git
+        def interrupted(root, *args):
+            result = original(root, *args)
+            if 'commit' in args and Path(root).is_relative_to(self.home / 'worktrees'):
+                raise SystemExit('synthetic process termination after commit')
+            return result
+        engineer = ScriptedEngineer([(self.old, self.good)])
+        reviewer = ScriptedReviewer()
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        with patch.object(delivery, 'git', interrupted), self.assertRaises(SystemExit):
+            delivery.progress_issue(run, engineer, reviewer)
+        self.assertEqual(run.status()['status'], 'commit_prepared')
+        result = delivery.progress_issue(run, engineer, reviewer)
+        self.assert_delivered(result, run)
+        self.assertEqual((engineer.calls, reviewer.calls), (1, 1))
+
+    def test_prepared_but_unstarted_commit_resumes_once(self):
+        original = delivery.git
+        def interrupted(root, *args):
+            if 'commit' in args and Path(root).is_relative_to(self.home / 'worktrees'):
+                raise SystemExit('synthetic termination before commit')
+            return original(root, *args)
+        engineer = ScriptedEngineer([(self.old, self.good)])
+        reviewer = ScriptedReviewer()
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        with patch.object(delivery, 'git', interrupted), self.assertRaises(SystemExit):
+            delivery.progress_issue(run, engineer, reviewer)
+        result = delivery.progress_issue(run, engineer, reviewer)
+        self.assert_delivered(result, run)
+        self.assertEqual((engineer.calls, reviewer.calls), (1, 1))
+
+    def test_secret_proposal_never_reaches_commit(self):
+        secret = 'ghp_' + 'A' * 36
+        replacement = "'"+secret+"'"
+        result, _, _, reviewer = self.execute([(self.old, replacement)] * 2)
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(reviewer.calls, 0)
+        self.assertFalse((self.home / 'worktrees').exists())
+
+    def test_unexpected_materialized_file_blocks_commit(self):
+        import lite_profiles
+        original = lite_profiles.scoped_path
+        def injected(root, name, *args, **kwargs):
+            if Path(root).is_relative_to(self.home / 'worktrees'):
+                (Path(root) / 'unexpected.txt').write_text('synthetic')
+            return original(root, name, *args, **kwargs)
+        with patch.object(lite_profiles, 'scoped_path', injected):
+            result, _, _, _ = self.execute([(self.old, self.good)])
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['reason'], 'unexpected_candidate_path')
+
+    def test_running_effect_blocks_replay(self):
+        engineer = ScriptedEngineer([])
+        reviewer = ScriptedReviewer()
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        with delivery.configuration(self.home, self.value):
+            approval = delivery.admitted(self.url, self.value)
+        run.directory.mkdir(parents=True)
+        atomic_json(run.directory / 'state.json', {
+            'url': self.url, 'runtime': 'synthetic-runtime', 'status': 'running',
+            'admission': approval,
+            'capability_sha256': digest((self.home / 'consumer.json').read_bytes())})
+        result = delivery.progress_issue(run, engineer, reviewer)
+        self.assertEqual(result['reason'], 'interrupted_effect_completion_unknown')
+        self.assertEqual((engineer.calls, reviewer.calls), (0, 0))
+
+    def test_repository_only_failure_uses_single_executable_repair(self):
+        path = self.root / 'tests/test_existing.py'
+        path.write_text(path.read_text().replace('select([3,3]), [3,3]', 'select([3,3,3]), [3,3,3]'))
+        git(self.root, 'add', '--all')
+        git(self.root, '-c', 'user.name=Synthetic Fixture', '-c', 'user.email=fixture@example.test',
+            '-c', 'core.hooksPath=NUL', '-c', 'commit.gpgSign=false',
+            'commit', '-qm', 'Synthetic repository assertion')
+        self.value['baseline'] = git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        self.value['baseline_inventory_sha256'] = digest(consumer.encode({
+            p: digest(b) for p, b in delivery.repository_files(self.root, self.value['baseline']).items()}))
+        self.approve()
+        wrong = self.good + '[:2]'
+        result, run, engineer, reviewer = self.execute([(self.old, wrong), (wrong, self.good)])
+        self.assert_delivered(result, run)
+        self.assertEqual((engineer.calls, reviewer.calls), (2, 1))
+
+    def test_fake_success_print_does_not_pass_focused_checks(self):
+        wrong = "(print('verified_tests=2'), " + self.good + ")[1]"
+        result, _, _, reviewer = self.execute([(self.old, wrong)] * 3)
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(reviewer.calls, 0)
+
+    def test_altered_delivery_commit_invalidates_status(self):
+        result, run, _, _ = self.execute([(self.old, self.good)])
+        self.assert_delivered(result, run)
+        worktree = Path(result['worktree'])
+        (worktree / 'unexpected.txt').write_text('synthetic change')
+        with self.assertRaisesRegex(ValueError, 'delivery_commit_changed'):
+            run.status()
+
+
+class SandboxBoundaryTests(unittest.TestCase):
+    def run_runner(self, cleanup=0, network='none'):
+        container = 'a' * 64
+        inspection = {'Id': container, 'Image': consumer.IMAGE, 'Mounts': [],
+                      'Config': {'User': '65534:65534', 'Env': []},
+                      'HostConfig': {'NetworkMode': network, 'Privileged': False,
+                                     'CapDrop': ['ALL'], 'PidsLimit': 128, 'Memory': 512 * 1024 * 1024,
+                                     'SecurityOpt': ['no-new-privileges']}}
+        calls = []
+        def execute(args, **kwargs):
+            calls.append(args)
+            operation = args[1]
+            image = {'Id': consumer.IMAGE, 'Os': 'linux', 'Architecture': 'amd64',
+                     'Config': {'Env': []}}
+            output = {'image': json.dumps([image]).encode(),
+                      'create': container.encode(), 'inspect': json.dumps([inspection]).encode(),
+                      'wait': b'0'}.get(operation, b'')
+            return subprocess.CompletedProcess(args, cleanup if operation == 'rm' else 0,
+                                               output, b'')
+        with patch.object(consumer.subprocess, 'run', execute):
+            result = consumer.offline(Path('synthetic-snapshot'), 'check')
+        return result, calls
+
+    def test_actual_flags_and_created_container_cleanup(self):
+        result, calls = self.run_runner()
+        self.assertEqual(result[0], 0)
+        create = next(call for call in calls if call[1] == 'create')
+        self.assertIn('--pull', create)
+        self.assertEqual(create[create.index('--pull') + 1], 'never')
+        self.assertEqual(create[create.index('--network') + 1], 'none')
+        self.assertNotIn('--mount', create)
+        self.assertNotIn('-v', create)
+        self.assertEqual(calls[-1][-1], 'a' * 64)
+
+    def test_cleanup_failure_blocks_acceptance(self):
+        with self.assertRaisesRegex(ValueError, 'offline_cleanup_failed'):
+            self.run_runner(cleanup=1)
+
+    def test_inspected_network_mismatch_blocks_acceptance(self):
+        with self.assertRaisesRegex(ValueError, 'offline_isolation_verification_failed'):
+            self.run_runner(network='bridge')
+
+    def test_review_context_reserves_generation_before_dispatch(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            (store / 'candidate').mkdir()
+            patch_bytes = b'synthetic patch'
+            (store / 'candidate/candidate.patch').write_bytes(patch_bytes)
+            task = SimpleNamespace(spec={'requirement': 'x' * 7000},
+                                   selector={'compatibility': []})
+            receipt = {'candidate_sha256': digest(patch_bytes), 'run_id': 'candidate'}
+            client = Mock()
+            with patch.object(lite, 'STORE', store):
+                with self.assertRaisesRegex(ValueError, 'review_context_too_large'):
+                    task.spec.update(source='example.py', symbol='select')
+                    delivery.review_candidate(task, receipt, {}, {'review': {'digest': REVIEWER}}, client)
+            client.generate_structured.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

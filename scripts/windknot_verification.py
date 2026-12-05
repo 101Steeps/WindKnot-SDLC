@@ -1,0 +1,1966 @@
+"""Trusted deterministic intake for one explicitly approved consumer issue."""
+import argparse
+import ast
+from contextlib import contextmanager
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import shutil
+import sys
+import subprocess
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import lite_mission as lite
+import lite_opencode_consumer as consumer
+import lite_opencode_github as github
+import lite_opencode_policy as policy
+from lite_profiles import require, link
+from windknot_store import Blocked, Store, atomic_json, digest, encode, git, lock
+
+
+def document(path):
+    path = Path(path)
+    require(path.is_absolute() and not any(link(p) for p in (path, *path.parents)),
+            'linked_configuration')
+    with path.open('rb') as stream:
+        raw = stream.read(65537)
+    require(len(raw) <= 65536, 'configuration_too_large')
+    return lite.strict_json(raw), digest(raw)
+
+
+def local_requirement(path):
+    """Read a local requirement contract without granting admission."""
+    value, fingerprint = document(path)
+    require(isinstance(value, dict) and value.keys() == {'title', 'body'}
+            and isinstance(value['title'], str) and 0 < len(value['title'].strip()) <= 500
+            and isinstance(value['body'], str) and 0 < len(value['body'].strip()) <= 60000,
+            'invalid_local_requirement')
+    return {'kind': 'local', 'path': str(path), 'sha256': fingerprint,
+            'url': 'local:sha256:' + fingerprint,
+            'requirements': value}
+
+
+def capability(home, runtime):
+    """Only an owner policy pin authorizes executable consumer access."""
+    owner, _ = document(home / 'policy.json')
+    value, fingerprint = document(home / 'consumer.json')
+    require(isinstance(owner, dict) and isinstance(value, dict), 'invalid_consumer_capability')
+    require(owner.get('consumer_sha256') == fingerprint, 'consumer_capability_not_approved')
+    require(type(value.get('version')) is int and value['version'] == 1
+            and value.get('runtime') == runtime,
+            'consumer_runtime_mismatch')
+    require(re.fullmatch(r'[a-f0-9]{64}', value.get('engineer_digest', '')) is not None,
+            'engineer_identity_missing')
+    require(isinstance(value.get('registries'), dict)
+            and set(value['registries']) == {'github', 'roots', 'policies'},
+            'invalid_consumer_registries')
+    for entry in value['registries'].values():
+        require(isinstance(entry, dict) and set(entry) == {'path', 'sha256'},
+                'invalid_consumer_registries')
+        _, actual = document(entry['path'])
+        require(actual == entry['sha256'], 'consumer_registry_changed')
+    return value, fingerprint
+
+
+@contextmanager
+def configuration(home, value):
+    """Reuse the existing registry schemas and receipt readers in private storage."""
+    assignments = [
+        (github, 'REGISTRY', Path(value['registries']['github']['path'])),
+        (consumer, 'ROOTS', Path(value['registries']['roots']['path'])),
+        (policy, 'POLICIES', Path(value['registries']['policies']['path'])),
+        (policy, 'PROPOSALS', home / 'state/admissions'),
+        (consumer, 'WORK', home / 'state/consumers'),
+        (lite, 'STORE', home / 'state/lite'),
+        (consumer, 'DOCKER', value.get('tools', {}).get('docker', {}).get('path', 'docker')),
+        (consumer, 'DOCKER_HOST', value.get('tools', {}).get('docker', {}).get('endpoint')),
+        (consumer, 'DOCKER_CONFIG', home / 'state/docker-config'),
+        (consumer, 'DOCKER_RECEIPTS', home / 'state/docker-receipts'),
+        (consumer, 'RUNTIME_BASELINE', value.get('baseline')),
+    ]
+    if 'local_requirement' in value:
+        reference = value['local_requirement']
+        require(isinstance(reference, dict) and set(reference) == {'path', 'sha256'}
+                and isinstance(reference['path'], str)
+                and re.fullmatch(r'[a-f0-9]{64}', reference['sha256']),
+                'invalid_local_requirement_binding')
+        def fetch_local(url):
+            current = local_requirement(Path(reference['path']))
+            require(current['sha256'] == reference['sha256'] and url == current['url'],
+                    'local_requirement_changed')
+            return current['requirements']
+        assignments.append((github, 'fetch_issue', fetch_local))
+    old = [(module, name, getattr(module, name)) for module, name, _ in assignments]
+    try:
+        for module, name, replacement in assignments:
+            setattr(module, name, replacement)
+        yield
+    finally:
+        for module, name, original in old:
+            setattr(module, name, original)
+
+
+def admitted(url, value):
+    """Read-only validation precedes admission records and any inference."""
+    identity, number = github.issue_identity(url)
+    canonical = github.canonical_issue_url(identity, number)
+    require(url == canonical, 'noncanonical_issue_url')
+    entry = github.registration(identity)
+    approval = entry['issues'].get(str(number))
+    require(isinstance(approval, dict) and len(approval.get('scopes', [])) == 1,
+            'github_issue_scope_not_approved')
+    requirement = github.fetch_issue(canonical)
+    require(digest(consumer.encode(requirement)) == approval.get('requirements_sha256'),
+            'github_issue_requirements_changed')
+    repository = entry['repository']
+    root = policy.repository_root(repository)
+    require(Path(git(root, 'rev-parse', '--show-toplevel').decode().strip()).resolve() == root,
+            'registered_root_mismatch')
+    baseline = value.get('baseline')
+    require(isinstance(baseline, str) and re.fullmatch(r'[a-f0-9]{40}', baseline),
+            'baseline_not_pinned')
+    require(git(root, 'rev-parse', 'HEAD').decode().strip() == baseline, 'baseline_changed')
+    require(not git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'),
+            'consumer_baseline_dirty')
+    scope = approval['scopes'][0]
+    record, spec = policy.context(repository, scope)
+    require(spec['selector'] == policy.LITERAL_SELECTOR, 'unsupported_slice_scope')
+    profile = value.get('verification', {})
+    if spec['import_root'] not in ('', '.'):
+        require(profile.get('kind') in ('python311-unittest-nested', 'python314-unittest-nested',
+                                        'python314-unittest-nested-linux-windows-skips',
+                                        'python314-unittest-scoped')
+                and all(profile.get(key) == spec[key] for key in ('import_root', 'module', 'source')),
+                'nested_verifier_not_approved')
+        if profile.get('kind') in ('python314-unittest-nested', 'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped'):
+            require(profile.get('regression_test_id') ==
+                    Path(spec['test']).stem + '.ApprovedRegression.test_approved_behavior',
+                    'regression_identity_not_approved')
+    else:
+        require(profile.get('kind') == 'python311-unittest', 'repository_verifier_unavailable_or_unapproved')
+    files = repository_files(root, baseline)
+    require(digest(consumer.encode({p: digest(b) for p, b in files.items()}))
+            == value.get('baseline_inventory_sha256'), 'repository_inventory_changed')
+    require('_check_consumer.py' not in files and '_verification.json' not in files,
+            'reserved_verifier_path')
+    return {'url': canonical, 'repository': repository, 'scope': scope,
+            'baseline': baseline, 'requirements_sha256': approval['requirements_sha256'],
+            'admission_sha256': digest(consumer.encode(record))}
+
+
+class IssueRun:
+    def __init__(self, home, url, runtime):
+        self.home = Path(home)
+        self.url = url
+        self.runtime = runtime
+        identity, number = github.issue_identity(url)
+        require(url == github.canonical_issue_url(identity, number), 'noncanonical_issue_url')
+        self.key = digest(url.encode('ascii'))
+        self.directory = consumer.safe(self.home / 'state/issues' / self.key)
+
+    def status(self):
+        """No admission, network, tests or provider calls."""
+        path = self.directory / 'state.json'
+        if not path.exists():
+            return {'url': self.url, 'status': 'pending'}
+        value, _ = document(path)
+        require(value.get('url') == self.url and value.get('runtime') == self.runtime,
+                'run_identity_changed')
+        if value['status'] in ('SCOPED_VERIFIED', 'READY_FOR_INTEGRATION'):
+            candidate = value['candidate_sha256']
+            require(value['review']['verdict'] == 'accept'
+                    and value['review']['candidate_sha256'] == candidate
+                    and value['verification']['candidate_sha256'] == candidate
+                    and value['security']['scan'] == 'pass', 'delivery_evidence_changed')
+            approved, capability_hash = capability(self.home, self.runtime)
+            require(capability_hash == value['capability_sha256'], 'delivery_approval_changed')
+            check_profile(approved)
+            with configuration(self.home, approved):
+                if 'local_requirement' in approved:
+                    github.fetch_issue(self.url)
+                receipt = lite.resume(value['provenance_run'])
+                require(receipt['candidate_sha256'] == candidate
+                        and receipt['execution'] == 'executable_pass', 'delivery_focused_evidence_changed')
+            with configuration(self.home, approved):
+                check_delivery_review(self, value)
+            root = Path(value['worktree'])
+            require(git(root, 'rev-parse', 'HEAD').decode().strip() == value['commit']
+                    and git(root, 'rev-parse', 'HEAD^{tree}').decode().strip() == value['expected_tree']
+                    and not git(root, 'status', '--porcelain=v1', '-z'),
+                    'delivery_commit_changed')
+            for name, expected in value['verified_inventory'].items():
+                require(digest(git(root, 'show', value['commit'] + ':' + name)) == expected,
+                        'delivery_inventory_changed')
+            if approved['verification']['kind'] == 'python314-unittest-scoped' and value['status'] == 'READY_FOR_INTEGRATION':
+                integration, fingerprint = document(self.directory / 'integration.json')
+                require(fingerprint == value.get('integration_sha256')
+                        and integration.get('status') == 'pass'
+                        and integration.get('commit') == value['commit']
+                        and integration.get('tree') == value['expected_tree']
+                        and integration.get('capability_sha256') == capability_hash
+                        and integration.get('configuration_sha256') == digest(consumer.encode(approved['verification']))
+                        and digest((self.directory / 'integration.stdout').read_bytes()) == integration.get('stdout_sha256')
+                        and digest((self.directory / 'integration.stderr').read_bytes()) == integration.get('stderr_sha256'),
+                        'integration_evidence_changed')
+        return value
+
+    def start(self):
+        value, fingerprint = capability(self.home, self.runtime)
+        with configuration(self.home, value):
+            admission = admitted(self.url, value)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            with lock(self.directory / 'state.lock', 'issue_busy'):
+                state = self.status()
+                if state['status'] != 'pending':
+                    require(state.get('admission') == admission
+                            and state.get('capability_sha256') == fingerprint,
+                            'issue_approval_changed')
+                    return state
+                state = {'url': self.url, 'status': 'approved', 'runtime': self.runtime,
+                         'admission': admission, 'capability_sha256': fingerprint,
+                         'cloud_calls': 0, 'local_calls': 0}
+                atomic_json(self.directory / 'state.json', state)
+                return state
+
+
+
+# The one supported offline repository profile. Its source hash is approval-bound.
+REPOSITORY_DRIVER = b'''import json,pathlib,sys,unittest
+root=pathlib.Path(__file__).resolve().parent
+sys.path.insert(0,str(root))
+config=json.loads((root/"_verification.json").read_bytes())
+mode=sys.argv[1]
+if mode=="repository":
+ suite=unittest.defaultTestLoader.discover(str(root/"tests"))
+ expected=config["expected_tests"]
+else:
+ suite=unittest.defaultTestLoader.discover(str(root/"tests"),pattern=pathlib.Path(config["test"]).name)
+ expected=1
+result=unittest.TextTestRunner(verbosity=2).run(suite)
+valid=result.testsRun==expected and not result.errors and not result.skipped
+if mode=="standalone-red":
+ valid=valid and len(result.failures)==1
+else:
+ valid=valid and result.wasSuccessful()
+print("verified_tests="+str(result.testsRun),flush=True)
+print("verified_failures="+str(len(result.failures)),flush=True)
+print("verified_errors="+str(len(result.errors)),flush=True)
+print("verified_skips="+str(len(result.skipped)),flush=True)
+sys.exit(0 if valid else 1)
+'''
+
+NESTED_REPOSITORY_DRIVER = REPOSITORY_DRIVER.replace(
+    b'mode=sys.argv[1]',
+    b'''import importlib.util
+import_root=(root/config["import_root"]).resolve()
+source=(root/config["source"]).resolve()
+assert import_root.is_relative_to(root) and source==import_root/(config["module"]+".py")
+sys.path.insert(0,str(import_root))
+spec=importlib.util.find_spec(config["module"])
+assert spec is not None and pathlib.Path(spec.origin).resolve()==source
+mode=sys.argv[1]''')
+
+# A separate, still-unwired Python 3.14 driver. It rejects every skip until
+# independently verified exclusion receipts have a trusted integration path.
+PY314_REPOSITORY_DRIVER = b'''import importlib.util,json,pathlib,sys,unittest
+root=pathlib.Path(__file__).resolve().parent
+assert sys.version_info[:2]==(3,14)
+config=json.loads((root/"_verification.json").read_bytes())
+import_root=(root/config["import_root"]).resolve()
+source=(root/config["source"]).resolve()
+assert import_root.is_relative_to(root) and source==import_root/(config["module"]+".py")
+sys.path.insert(0,str(root))
+sys.path.insert(0,str(import_root))
+spec=importlib.util.find_spec(config["module"])
+assert spec is not None and pathlib.Path(spec.origin).resolve()==source
+mode=sys.argv[1]
+assert mode in ("repository","standalone-red","standalone-green")
+if mode=="repository":
+ suite=unittest.defaultTestLoader.discover(str(root/"tests"))
+ expected=config["test_ids"]
+else:
+ suite=unittest.defaultTestLoader.discover(str(root/"tests"),pattern=pathlib.Path(config["test"]).name)
+ expected=[config["regression_test_id"]]
+def flatten(node):
+ for item in node:
+  if isinstance(item,unittest.TestSuite):
+   yield from flatten(item)
+  else:
+   yield item
+tests=list(flatten(suite))
+ids=[item.id() for item in tests]
+assert isinstance(expected,list) and expected and len(ids)==len(set(ids))
+assert all(isinstance(item,str) for item in expected) and len(expected)==len(set(expected))
+assert sorted(ids)==sorted(expected)
+result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(tests))
+valid=result.testsRun==len(expected) and not result.errors and not result.skipped
+if mode=="standalone-red":
+ valid=valid and len(result.failures)==1
+else:
+ valid=valid and result.wasSuccessful()
+print("verified_tests="+str(result.testsRun),flush=True)
+print("verified_failures="+str(len(result.failures)),flush=True)
+print("verified_errors="+str(len(result.errors)),flush=True)
+print("verified_skips="+str(len(result.skipped)),flush=True)
+sys.exit(0 if valid else 1)
+'''
+
+PY314_INVENTORY_DRIVER = b'''import importlib.util,json,pathlib,sys,unittest
+root=pathlib.Path(__file__).resolve().parent
+assert sys.version_info[:2]==(3,14)
+config=json.loads((root/"_verification.json").read_bytes())
+import_root=(root/config["import_root"]).resolve()
+source=(root/config["source"]).resolve()
+assert import_root.is_relative_to(root) and source==import_root/(config["module"]+".py")
+sys.path.insert(0,str(root))
+sys.path.insert(0,str(import_root))
+spec=importlib.util.find_spec(config["module"])
+assert spec is not None and pathlib.Path(spec.origin).resolve()==source
+suite=unittest.defaultTestLoader.discover(str(root/"tests"))
+def flatten(node):
+ for item in node:
+  if isinstance(item,unittest.TestSuite):
+   yield from flatten(item)
+  else:
+   yield item
+tests=list(flatten(suite))
+ids=[item.id() for item in tests]
+expected=[item for item in config["test_ids"] if item!=config["regression_test_id"]]
+skipped=[]
+for item in tests:
+ method=getattr(item,item._testMethodName,None)
+ if getattr(type(item),"__unittest_skip__",False) or getattr(method,"__unittest_skip__",False):
+  skipped.append(item.id())
+assert len(ids)==len(set(ids)) and sorted(ids)==sorted(expected)
+print("inventory_skips="+str(len(skipped)),flush=True)
+sys.exit(1 if skipped else 0)
+'''
+
+# These identities and reasons are the only Linux platform exclusions offered.
+# A separate capability must opt in; Docker-dependent tests are never excluded.
+LINUX_WINDOWS_SKIPS = {
+    'test_windknot_opencode_v2.OpenCodeStartupTests.test_live_opencode_connects_to_its_lite_backend':
+        'enable explicitly with WINDKNOT_LIVE_OPENCODE=1',
+    'test_windknot_runtime.RuntimeTests.test_install_and_run_from_unrelated_powershell_directory':
+        'Windows installer',
+}
+
+PY314_WINDOWS_REPOSITORY_DRIVER = PY314_REPOSITORY_DRIVER.replace(
+    b'valid=result.testsRun==len(expected) and not result.errors and not result.skipped',
+    b'''assert sys.platform.startswith("linux")
+actual={test.id():reason for test,reason in result.skipped}
+allowed=config["allowed_skips"] if mode=="repository" else {}
+valid=result.testsRun==len(expected) and not result.errors and actual==allowed''')
+
+PY314_WINDOWS_INVENTORY_DRIVER = PY314_INVENTORY_DRIVER.replace(
+    b'skipped.append(item.id())',
+    b'''skipped.append((item.id(),getattr(type(item),"__unittest_skip_why__","") or getattr(method,"__unittest_skip_why__","")))''').replace(
+    b'print("inventory_skips="+str(len(skipped)),flush=True)\nsys.exit(1 if skipped else 0)',
+    b'''assert sys.platform.startswith("linux")
+allowed=config["allowed_skips"]
+actual=dict(skipped)
+unapproved={key:value for key,value in actual.items() if allowed.get(key)!=value}
+missing={key:value for key,value in allowed.items() if actual.get(key)!=value}
+print("inventory_skips="+str(len(skipped)),flush=True)
+sys.exit(1 if unapproved or missing else 0)''')
+
+
+def check_profile(value):
+    profile = value.get('verification', {})
+    require(isinstance(profile, dict), 'invalid_verification_profile')
+    kind = profile.get('kind')
+    drivers = {'python311-unittest': REPOSITORY_DRIVER, 'python311-unittest-nested': NESTED_REPOSITORY_DRIVER,
+               'python314-unittest-nested': PY314_REPOSITORY_DRIVER,
+               'python314-unittest-nested-linux-windows-skips': PY314_WINDOWS_REPOSITORY_DRIVER,
+               'python314-unittest-scoped': PY314_REPOSITORY_DRIVER}
+    driver = drivers.get(kind)
+    py314 = kind in ('python314-unittest-nested', 'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped')
+    expected_image = consumer.PY314_REPOSITORY_IMAGE if py314 else consumer.IMAGE
+    require(driver is not None
+            and profile.get('image') == expected_image
+            and profile.get('driver_sha256') == digest(driver)
+            and type(profile.get('expected_tests')) is int
+            and 1 <= profile['expected_tests'] <= 500,
+            'repository_verifier_unavailable_or_unapproved')
+    if kind in ('python311-unittest-nested', 'python314-unittest-nested',
+                'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped'):
+        root = policy.validate_import_root(profile.get('import_root'))
+        require(root not in ('', '.') and isinstance(profile.get('module'), str)
+                and profile['module'].isidentifier()
+                and profile.get('source') == (Path(root) / (profile['module'] + '.py')).as_posix(),
+                'nested_verifier_not_approved')
+    if py314:
+        ids = profile.get('test_ids')
+        regression_id = profile.get('regression_test_id')
+        windows_skips = kind == 'python314-unittest-nested-linux-windows-skips'
+        inventory_driver = PY314_WINDOWS_INVENTORY_DRIVER if windows_skips else PY314_INVENTORY_DRIVER
+        require(profile.get('inventory_driver_sha256') == digest(inventory_driver)
+                and isinstance(ids, list) and len(ids) == profile['expected_tests']
+                and all(isinstance(item, str) and 0 < len(item) <= 300 for item in ids)
+                and ids == sorted(set(ids)) and regression_id in ids,
+                'test_inventory_not_approved')
+        if windows_skips:
+            allowed = profile.get('allowed_skips')
+            require(isinstance(allowed, dict) and allowed and
+                    all(key in LINUX_WINDOWS_SKIPS and LINUX_WINDOWS_SKIPS[key] == reason and key in ids
+                        for key, reason in allowed.items()), 'test_exclusions_not_approved')
+        if kind == 'python314-unittest-scoped':
+            require(profile.get('allowed_skips') == LINUX_WINDOWS_SKIPS
+                    and set(LINUX_WINDOWS_SKIPS) <= set(ids), 'test_exclusions_not_approved')
+            require(profile.get('integration_authority') == 'trusted-local-operator-host-docker',
+                    'trusted_integration_not_approved')
+            require('symbol_replacement' not in profile or profile['symbol_replacement'] is True,
+                    'invalid_symbol_replacement')
+            require('review_on_reject' not in profile or profile['review_on_reject'] == 'stop',
+                    'invalid_review_policy')
+    require(value.get('allow_local_commit') is True, 'local_commit_not_approved')
+    review = value.get('review', {})
+    require(isinstance(review, dict), 'invalid_review_profile')
+    if review.get('kind') == 'cloud':
+        require(review == {'kind': 'cloud', 'provider': 'codex', 'fresh_context': True,
+                           'disclosure': 'approved_issue_scope_candidate_and_verification'},
+                'independent_reviewer_not_approved')
+    else:
+        require(review.get('fresh_context') is True
+                and isinstance(review.get('digest'), str)
+                and re.fullmatch(r'[a-f0-9]{64}', review['digest']),
+                'independent_reviewer_not_approved')
+        qualification, actual = document(review['qualification'])
+        require(actual == review.get('qualification_sha256')
+                and qualification == {'digest': review['digest'], 'role': 'independent-review',
+                                      'seeded_defects': 'pass', 'false_positives': 'pass'},
+                'reviewer_not_qualified')
+    author = value.get('author', {})
+    require(isinstance(author, dict), 'commit_author_not_approved')
+    require(isinstance(author.get('name'), str) and 0 < len(author['name']) <= 80
+            and not any(ord(character) < 32 or ord(character) == 127
+                        for character in author['name'])
+            and isinstance(author.get('email'), str)
+            and re.fullmatch(r'[A-Za-z0-9_.+-]+@(?:users\.noreply\.github\.com|example\.test)',
+                             author['email']),
+            'commit_author_not_approved')
+    return profile
+
+
+def preflight(value):
+    import subprocess
+    for name in ('docker', 'gitleaks'):
+        tool = value.get('tools', {}).get(name, {})
+        path = Path(tool.get('path', ''))
+        require(path.is_absolute() and not any(link(p) for p in (path, *path.parents))
+                and path.is_file() and digest(path.read_bytes()) == tool.get('sha256'),
+                'trusted_tool_missing_or_changed')
+    endpoint = value['tools']['docker'].get('endpoint')
+    require(endpoint in ('npipe:////./pipe/dockerDesktopLinuxEngine', 'unix:///var/run/docker.sock'),
+            'docker_endpoint_not_local')
+    config = consumer.safe(consumer.DOCKER_CONFIG)
+    config.mkdir(parents=True, exist_ok=True)
+    configuration_path = config / 'config.json'
+    expected = {'auths': {}, 'proxies': {}}
+    if configuration_path.exists():
+        current, _ = document(configuration_path)
+        require(current == expected, 'docker_configuration_changed')
+    else:
+        atomic_json(configuration_path, expected)
+    require({p.name for p in config.iterdir()} == {'config.json'}, 'docker_configuration_changed')
+    images = [consumer.IMAGE]
+    if value.get('verification', {}).get('kind') in ('python314-unittest-nested',
+                                                       'python314-unittest-nested-linux-windows-skips',
+                                                       'python314-unittest-scoped'):
+        images.append(consumer.PY314_REPOSITORY_IMAGE)
+    for image in images:
+        response = subprocess.run([value['tools']['docker']['path'], '--host', endpoint,
+                                   '--config', str(config), 'image', 'inspect',
+                                   image, '--format', '{{.Id}} {{.Os}}/{{.Architecture}}'],
+                                  capture_output=True, timeout=10)
+        require(response.returncode == 0 and response.stdout.decode().strip()
+                == image + ' linux/amd64', 'offline_image_unavailable_or_changed')
+
+
+def repository_files(root, baseline):
+    """Read Git blobs, never private untracked evidence or Git configuration."""
+    files = {}
+    names = {}
+    for row in git(root, 'ls-tree', '-r', '-z', baseline).split(b'\0'):
+        if not row:
+            continue
+        meta, name = row.split(b'\t', 1)
+        mode, kind, oid = meta.split()
+        path = name.decode('utf-8')
+        require(mode == b'100644' and kind == b'blob'
+                and not path.startswith(('.local/', '.git/')), 'unsupported_repository_entry')
+        from windknot_store import portable
+        require(portable(path), 'unsupported_repository_path')
+        for component in (Path(path), *Path(path).parents):
+            spelling = component.as_posix()
+            folded = spelling.casefold()
+            require(names.get(folded, spelling) == spelling, 'repository_case_collision')
+            names[folded] = spelling
+        size = int(git(root, 'cat-file', '-s', oid.decode('ascii')))
+        require(len(files) < 200 and size <= 4 * 1024 * 1024
+                and sum(map(len, files.values())) + size <= 16 * 1024 * 1024,
+                'repository_snapshot_too_large')
+        files[path] = git(root, 'cat-file', 'blob', oid.decode('ascii'))
+    require(len(files) <= 200 and sum(map(len, files.values())) <= 16 * 1024 * 1024, 'repository_snapshot_too_large')
+    return files
+
+
+def ordinary_checks(task, receipt, value, baseline):
+    from tempfile import TemporaryDirectory
+    from lite_profiles import snapshot
+    profile = check_profile(value)
+    files = repository_files(task.root, baseline)
+    require(digest(consumer.encode({p: digest(b) for p, b in files.items()}))
+            == value.get('baseline_inventory_sha256'), 'repository_inventory_changed')
+    original = dict(files)
+    for name, expected in receipt['candidate_inventory'].items():
+        if expected is not None:
+            content = (lite.STORE / receipt['run_id'] / 'scratch' / name).read_bytes()
+            require(digest(content) == expected, 'candidate_changed')
+            files[name] = content
+    results = []
+    scoped = profile['kind'] == 'python314-unittest-scoped'
+    for mode in (('standalone-red', 'standalone-green') if scoped else
+                 ('standalone-red', 'standalone-green', 'repository')):
+        selected = dict(files)
+        if mode == 'standalone-red':
+            selected[task.spec['source']] = original[task.spec['source']]
+        require('_check_consumer.py' not in selected and '_verification.json' not in selected,
+                'reserved_verifier_path')
+        windows_skips = profile['kind'] == 'python314-unittest-nested-linux-windows-skips'
+        py314 = profile['kind'] in ('python314-unittest-nested', 'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped')
+        nested = profile['kind'] in ('python311-unittest-nested', 'python314-unittest-nested',
+                                     'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped')
+        selected['_check_consumer.py'] = (PY314_WINDOWS_REPOSITORY_DRIVER if windows_skips else
+                                          PY314_REPOSITORY_DRIVER if py314 else
+                                          NESTED_REPOSITORY_DRIVER if nested else REPOSITORY_DRIVER)
+        config = {'test': task.spec['test'], 'expected_tests': profile['expected_tests']}
+        if nested:
+            config.update({key: profile[key] for key in ('import_root', 'module', 'source')})
+        if py314:
+            config.update({key: profile[key] for key in ('test_ids', 'regression_test_id')})
+        if windows_skips:
+            config['allowed_skips'] = profile['allowed_skips']
+        selected['_verification.json'] = consumer.encode(config)
+        with TemporaryDirectory(dir=task.directory) as tmp:
+            location = Path(tmp) / 'snapshot'
+            snapshot(location, selected)
+            options = {'isolated': True}
+            if py314:
+                options['repository_image'] = True
+            code, stdout, stderr = consumer.offline(location, mode, profile['image'], **options)
+        consumer.save_log(task.directory, 'ordinary-' + mode, 'stdout', stdout)
+        consumer.save_log(task.directory, 'ordinary-' + mode, 'stderr', stderr)
+        expected = profile['expected_tests'] if mode == 'repository' else 1
+        completed = re.search(
+            rb'^verified_tests=' + str(expected).encode() + rb'\r?$', stdout, re.M)
+        observation = {'check': mode, 'exit_code': code, 'tests': expected,
+                       'stdout_sha256': digest(stdout), 'stderr_sha256': digest(stderr)}
+        if code != 0:
+            assertion = (mode != 'standalone-red' and completed
+                         and re.search(rb'^verified_failures=[1-9][0-9]*\r?$', stdout, re.M)
+                         and re.search(rb'^verified_errors=0\r?$', stdout, re.M)
+                         and re.search(rb'^verified_skips=' + str(len(profile['allowed_skips']) if windows_skips and mode == 'repository' else 0).encode() + rb'\r?$', stdout, re.M))
+            require(assertion, 'ordinary_repository_check_failed')
+            return files, {'candidate_sha256': receipt['candidate_sha256'],
+                           'failure': observation, 'configuration_sha256':
+                           digest(consumer.encode(profile))}
+        require(completed, 'ordinary_repository_check_failed')
+        results.append(observation)
+    return files, {'candidate_sha256': receipt['candidate_sha256'],
+                   'qualification': 'scoped' if scoped else 'repository',
+                   'configuration_sha256': digest(consumer.encode(profile)),
+                   'snapshot_sha256': digest(consumer.encode({p: digest(b) for p, b in files.items()})),
+                   'checks': results}
+
+
+def repository_repair(task, receipt, verification, client):
+    require(verification['candidate_sha256'] == receipt['candidate_sha256'],
+            'repository_repair_evidence_changed')
+    proof = {'candidate_sha256': receipt['candidate_sha256'], 'run_id': receipt['run_id'],
+             'selector_id': task.proposal + '-repository', 'exit_code': 1,
+             'verification': verification}
+    evidence = task.directory / 'repository-failure.json'
+    atomic_json(evidence, proof)
+    registered = consumer.register_evidence(evidence)
+    contract = task.policy('implementation', None)
+    contract['parent'] = {key: receipt[key] for key in ('run_id', 'candidate_sha256')}
+    run_id = task.proposal + '-repository-repair'
+    edit = contract['tasks'][0]
+    edit.update(id=run_id, stage='executable_repair',
+                parent_task_id=receipt['tasks'][0]['id'],
+                failure='The approved standalone or repository unittest check failed an assertion. '
+                        'Repair the admitted function while retaining the approved regression.',
+                evidence={**{key: proof[key] for key in
+                             ('candidate_sha256', 'run_id', 'selector_id', 'exit_code')},
+                          'sha256': registered['evidence_sha256']})
+    edit['allowed_edits'][task.spec['source']]['base_sha256'] = (
+        receipt['candidate_inventory'][task.spec['source']])
+    path = task.directory / 'repository-repair-contract.json'
+    atomic_json(path, contract)
+    repaired = lite.run(path, run_id, client)
+    require(repaired['status'] == 'static_candidate', 'repository_repair_failed')
+    task.directory = task.directory / 'repository-repair-checks'
+    task.directory.mkdir()
+    task.evaluate('repair', repaired)
+    require(lite.resume(run_id)['execution'] == 'executable_pass', 'repository_repair_failed')
+    return repaired
+
+
+def reviewer_response_schema(task, receipt):
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': [
+            'candidate_sha256', 'verdict', 'findings'
+        ],
+        'properties': {
+            'candidate_sha256': {
+                'type': 'string',
+                'enum': [receipt['candidate_sha256']],
+            },
+            'verdict': {
+                'type': 'string',
+                'enum': ['accept', 'reject'],
+            },
+            'findings': {
+                'type': 'array',
+                'maxItems': 4,
+                'items': {
+                    'type': 'object',
+                    'additionalProperties': False,
+                    'required': [
+                        'id', 'path', 'symbol', 'detail'
+                    ],
+                    'properties': {
+                        'id': {
+                            'type': 'string',
+                            'enum': [
+                                'req-001', 'req-002',
+                                'req-003', 'req-004'
+                            ],
+                        },
+                        'path': {
+                            'type': 'string',
+                            'enum': [task.spec['source']],
+                        },
+                        'symbol': {
+                            'type': 'string',
+                            'enum': [task.spec['symbol']],
+                        },
+                        'detail': {
+                            'type': 'string',
+                            'minLength': 1,
+                            'maxLength': 1000,
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def review_candidate(task, receipt, verification, value, client=None):
+    review = value['review']
+    client = client or lite.Ollama(
+        expected_digest=review['digest'],
+        structured_schema=reviewer_response_schema(task, receipt),
+    )
+    patch = (lite.STORE / receipt['run_id'] / 'candidate.patch').read_bytes()
+    require(digest(patch) == receipt['candidate_sha256'], 'review_candidate_changed')
+    prompt = consumer.encode({
+        'instruction': 'Independent read-only review. Return JSON with candidate_sha256, verdict '
+                       '(accept or reject), findings. Each finding has exactly id, path, symbol, detail. '
+'Finding IDs must contain only lowercase ASCII letters, digits and hyphens, '
+'with 1 to 60 characters, for example req-001. '
+'Use the exact approved source path and symbol supplied below. '
+'Provide at most four findings, each with a nonempty detail of at most 1000 characters. '
+'An accept verdict requires an empty findings list; reject requires findings. '
+                       'Reject material requirement defects. Never amend scope or execute tools.',
+        'source': task.spec['source'], 'symbol': task.spec['symbol'],
+        'requirement': task.spec['requirement'], 'candidate_sha256': receipt['candidate_sha256'],
+        'diff': patch.decode('utf-8'), 'verification': verification,
+        'compatibility': task.selector['compatibility']})
+    from lite_profiles import CHAT_TEMPLATE_RESERVE
+    budget = lite.OPTIONS['num_ctx'] - lite.OPTIONS['num_predict'] - CHAT_TEMPLATE_RESERVE
+    require(len(prompt) <= budget, 'review_context_too_large')
+    artifacts = consumer.safe(lite.STORE / '_reviews')
+    artifacts.mkdir(parents=True, exist_ok=True)
+    prompt_path = artifacts / (digest(prompt) + '.prompt.json')
+    if prompt_path.exists():
+        require(prompt_path.read_bytes() == prompt, 'review_prompt_changed')
+    else:
+        consumer.save_new(prompt_path, prompt)
+    response = client.generate_structured(prompt.decode('ascii'), 120)
+    require(response.get('model') == lite.MODEL and response.get('done') is True
+            and response.get('done_reason') == 'stop'
+            and client.identity.get('digest') == review['digest'], 'invalid_reviewer_response')
+    content = response.get('message', {}).get('content')
+    require(isinstance(content, str), 'invalid_reviewer_response')
+    raw = content.encode('utf-8')
+    response_path = artifacts / (digest(raw) + '.response.json')
+    if response_path.exists():
+        require(response_path.read_bytes() == raw, 'review_response_changed')
+    else:
+        consumer.save_new(response_path, raw)
+    verdict = lite.strict_json(content)
+    require(isinstance(verdict, dict)
+            and set(verdict) == {'candidate_sha256', 'verdict', 'findings'}
+            and verdict['candidate_sha256'] == receipt['candidate_sha256']
+            and verdict['verdict'] in ('accept', 'reject')
+            and isinstance(verdict['findings'], list) and len(verdict['findings']) <= 4,
+            'invalid_review')
+    for finding in verdict['findings']:
+        require(isinstance(finding, dict) and set(finding) == {'id', 'path', 'symbol', 'detail'}
+                and isinstance(finding['id'], str) and re.fullmatch(r'[a-z0-9-]{1,60}', finding['id'])
+                and finding['path'] == task.spec['source']
+                and finding['symbol'] == task.spec['symbol']
+                and isinstance(finding['detail'], str) and 0 < len(finding['detail']) <= 1000,
+                'invalid_review_finding')
+    require((verdict['verdict'] == 'accept') == (not verdict['findings']),
+            'inconsistent_review')
+    return verdict, {'response_sha256': digest(raw), 'prompt_sha256': digest(prompt),
+                     'model_digest': review['digest'], 'observed_identity': client.identity,
+                     'input_tokens': response.get('prompt_eval_count'),
+                     'output_tokens': response.get('eval_count')}
+
+
+def cloud_review_request(run, task, receipt, verification, admission, capability_hash):
+    """Build the exact evidence package the owner authorized for cloud review."""
+    patch = (lite.STORE / receipt['run_id'] / 'candidate.patch').read_bytes()
+    require(digest(patch) == receipt['candidate_sha256'] == verification['candidate_sha256'],
+            'review_candidate_changed')
+    issue = github.fetch_issue(run.url)
+    require(digest(consumer.encode(issue)) == admission['requirements_sha256'],
+            'github_issue_requirements_changed')
+    return {'schema': 1, 'url': run.url, 'baseline': admission['baseline'],
+            'candidate_sha256': receipt['candidate_sha256'], 'capability_sha256': capability_hash,
+            'requirements_sha256': admission['requirements_sha256'], 'issue': issue,
+            'approved_scope': task.spec, 'candidate_patch': patch.decode('utf-8'),
+            'verification': verification, 'focused_execution': {
+                'run_id': receipt['run_id'], 'candidate_sha256': receipt['candidate_sha256'],
+                'execution': receipt['execution']}}
+
+
+def validate_cloud_report(report, request, request_hash):
+    require(isinstance(report, dict) and set(report) == {
+        'schema', 'request_sha256', 'candidate_sha256', 'capability_sha256',
+        'requirements_sha256', 'verification_sha256', 'reviewer', 'usage', 'verdict', 'summary', 'findings'},
+        'invalid_cloud_review')
+    require(report['schema'] == 1 and report['request_sha256'] == request_hash
+            and report['candidate_sha256'] == request['candidate_sha256']
+            and report['capability_sha256'] == request['capability_sha256']
+            and report['requirements_sha256'] == request['requirements_sha256']
+            and report['verification_sha256'] == digest(encode(request['verification'])),
+            'cloud_review_binding_changed')
+    reviewer = report['reviewer']
+    require(isinstance(reviewer, dict) and set(reviewer) == {
+        'provider', 'identity', 'model_identifier', 'fresh_context'}
+        and reviewer['provider'] == 'codex' and reviewer['fresh_context'] is True
+        and isinstance(reviewer['identity'], str) and len(reviewer['identity']) <= 200
+        and re.fullmatch(r'/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+', reviewer['identity'])
+        and (reviewer['model_identifier'] is None or
+             isinstance(reviewer['model_identifier'], str) and 0 < len(reviewer['model_identifier'].strip()) <= 200),
+        'invalid_cloud_reviewer')
+    require(isinstance(report['usage'], dict) and set(report['usage']) == {'input_tokens', 'output_tokens'}
+            and all(value is None or type(value) is int and value >= 0 for value in report['usage'].values()),
+            'invalid_cloud_review_usage')
+    require(isinstance(report['summary'], str) and 0 < len(report['summary'].strip()) <= 10000
+            and report['verdict'] in ('accept', 'reject') and isinstance(report['findings'], list)
+            and len(report['findings']) <= 20
+            and all(isinstance(f, dict) and set(f) == {'id', 'detail'}
+                    and isinstance(f['id'], str) and re.fullmatch(r'[a-z0-9-]{1,60}', f['id'])
+                    and isinstance(f['detail'], str) and 0 < len(f['detail'].strip()) <= 3000
+                    for f in report['findings'])
+            and len({f['id'] for f in report['findings']}) == len(report['findings'])
+            and ((report['verdict'] == 'accept') == (not report['findings'])), 'invalid_cloud_review')
+    return report
+
+
+def check_cloud_review(run, state):
+    request, request_hash = document(run.directory / 'cloud-review-request.json')
+    report, report_hash = document(run.directory / 'cloud-review-response.json')
+    require(request_hash == state['cloud_request_sha256']
+            and report_hash == state['review_evidence_sha256']
+            and request['candidate_sha256'] == state['candidate_sha256']
+            and request['capability_sha256'] == state['capability_sha256']
+            and request['requirements_sha256'] == state['admission']['requirements_sha256']
+            and request['verification'] == state['verification'], 'cloud_review_binding_changed')
+    validate_cloud_report(report, request, request_hash)
+    require(report['verdict'] == 'accept' and state.get('cloud_review_calls') == 1
+            and state.get('cloud_review_usage') == report['usage'] and state['review'] == {
+        'candidate_sha256': report['candidate_sha256'], 'verdict': 'accept',
+        'origin': 'cloud', 'reviewer': report['reviewer']}, 'cloud_review_binding_changed')
+
+
+def check_delivery_review(run, state):
+    """Validate local review or a separately approved external continuation."""
+    require(state['review']['candidate_sha256'] == state['candidate_sha256']
+            and state['review']['verdict'] == 'accept', 'delivery_review_changed')
+    if state.get('cloud_request_sha256'):
+        approved, fingerprint = capability(run.home, run.runtime)
+        require(fingerprint == state['capability_sha256'] and approved['review'].get('kind') == 'cloud',
+                'cloud_review_not_approved')
+        check_cloud_review(run, state)
+        return
+    if state.get('external_continuation'):
+        proposal, proposal_hash = document(run.directory / 'proposal.json')
+        approval, _ = document(run.directory / 'approval.json')
+        require(proposal_hash == state['external_continuation']
+                and approval.get('proposal_sha256') == proposal_hash
+                and approval.get('candidate_sha256') == state['candidate_sha256']
+                and proposal['candidate_sha256'] == state['candidate_sha256']
+                and proposal['original_capability_sha256'] == state['capability_sha256']
+                and proposal['admission'] == state['admission']
+                and proposal['verification'] == state['verification']
+                and state['review'] == {'candidate_sha256': proposal['candidate_sha256'], 'verdict': 'accept',
+                    'origin': 'owner-approved external review', 'reviewer': proposal['review']['reviewer'],
+                    'model_identifier': proposal['review']['model_identifier']}, 'external_approval_changed')
+        identity, source = Store(run.home).load('candidate', proposal['delivery_runtime']['commit'],
+                                                proposal['delivery_runtime'])
+        require(Path(__file__).resolve() == (source / 'scripts/windknot_verification.py').resolve(),
+                'external_runtime_changed')
+        report = Path(proposal['review']['path'])
+        require(report.is_absolute() and not any(link(p) for p in (report, *report.parents))
+                and report.is_file() and digest(report.read_bytes()) == proposal['review']['sha256'],
+                'external_review_changed')
+        original = IssueRun(run.home, run.url, run.runtime)
+        _, original_hash = document(original.directory / 'state.json')
+        _, review_hash = document(original.directory / proposal['original_review_record'])
+        require(original_hash == proposal['original_state_sha256']
+                and review_hash == proposal['original_review_sha256'], 'original_review_changed')
+        return
+    require(re.fullmatch(r'review-[01]\.json', state.get('review_record', '')),
+            'delivery_evidence_changed')
+    review, review_hash = document(run.directory / state['review_record'])
+    require(review_hash == state.get('review_evidence_sha256')
+            and review.get('verdict') == state['review']
+            and review.get('verification') == state['verification'], 'delivery_evidence_changed')
+    response = (lite.STORE / '_reviews' /
+                (review['usage']['response_sha256'] + '.response.json')).read_bytes()
+    require(digest(response) == review['usage']['response_sha256']
+            and lite.strict_json(response) == state['review'], 'delivery_review_response_changed')
+
+
+def commit_prepared(run, value, state):
+    path = consumer.safe(Path(state['worktree']))
+    expected_path = run.home / 'worktrees' / ('issue-' + run.key[:24])
+    require(path == expected_path and state['branch'] == 'windknot/issue-' + run.key[:24]
+            and git(path, 'branch', '--show-current').decode().strip() == state['branch'],
+            'commit_worktree_identity_changed')
+    check_delivery_review(run, state)
+    receipt = lite.resume(state['provenance_run'])
+    require(receipt['candidate_sha256'] == state['candidate_sha256']
+            and receipt['execution'] == 'executable_pass', 'commit_evidence_changed')
+    head = git(path, 'rev-parse', 'HEAD').decode().strip()
+    if head == state['admission']['baseline']:
+        require(not git(path, 'diff', '--name-only')
+                and not git(path, 'ls-files', '--others', '--exclude-standard')
+                and set(git(path, 'diff', '--cached', '--name-only').decode().splitlines())
+                == set(state['verified_inventory'])
+                and git(path, 'write-tree').decode().strip() == state['expected_tree'],
+                'commit_index_changed')
+        for name, expected in state['verified_inventory'].items():
+            require(digest(git(path, 'show', ':' + name)) == expected, 'commit_index_changed')
+        author = value['author']
+        git(path, '-c', 'core.hooksPath=NUL', '-c', 'commit.gpgSign=false',
+            '-c', 'user.name=' + author['name'], '-c', 'user.email=' + author['email'],
+            'commit', '-m', 'Resolve approved issue ' + state['admission']['url'])
+        head = git(path, 'rev-parse', 'HEAD').decode().strip()
+    require(git(path, 'rev-parse', 'HEAD^').decode().strip() == state['admission']['baseline']
+            and git(path, 'rev-parse', 'HEAD^{tree}').decode().strip() == state['expected_tree']
+            and not git(path, 'status', '--porcelain=v1', '-z'), 'unverified_delivery_commit')
+    return head
+
+
+def materialize_and_commit(task, receipt, files, run, value, state):
+    from lite_profiles import scoped_path
+    import subprocess
+    require(git(task.root, 'rev-parse', 'HEAD').decode().strip() == state['admission']['baseline'],
+            'consumer_baseline_changed')
+    path = consumer.safe(run.home / 'worktrees' / ('issue-' + run.key[:24]))
+    branch = 'windknot/issue-' + run.key[:24]
+    require(not path.exists()
+            and not git(task.root, 'branch', '--list', branch).strip(),
+            'issue_worktree_collision')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for name in files:
+        require(git(task.root, 'check-attr', 'filter', '--', name).decode().strip()
+                == name + ': filter: unspecified', 'unapproved_git_filter')
+    git(task.root, '-c', 'core.hooksPath=NUL', 'worktree', 'add', '-b', branch,
+        str(path), state['admission']['baseline'])
+    require(git(path, 'rev-parse', 'HEAD').decode().strip() == state['admission']['baseline'],
+            'issue_worktree_baseline_changed')
+    changed = (task.spec['source'], task.spec['test'])
+    for name in changed:
+        candidate = scoped_path(path, name, test=name == task.spec['test'],
+                                absent=name == task.spec['test'])
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        candidate.write_bytes(files[name])
+    require(set(git(path, 'diff', '--name-only').decode().splitlines())
+            | set(git(path, 'ls-files', '--others', '--exclude-standard').decode().splitlines())
+            == set(changed), 'unexpected_candidate_path')
+    for name in changed:
+        require(git(path, 'check-attr', 'filter', '--', name).decode().strip()
+                == name + ': filter: unspecified', 'unapproved_git_filter')
+    scan_config = consumer.safe(run.directory / 'gitleaks.toml')
+    scan_config.write_text('[extend]\nuseDefault = true\n', encoding='ascii')
+    ignore = consumer.safe(run.directory / 'empty-gitleaksignore')
+    ignore.write_bytes(b'')
+    scan_flags = ['--redact=100', '--no-banner', '--config', str(scan_config),
+                  '--gitleaks-ignore-path', str(ignore), '--ignore-gitleaks-allow']
+    import os
+    environment = {key: item for key, item in os.environ.items()
+                   if not key.upper().startswith(('GITLEAKS_', 'GIT_'))}
+    environment.update(GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
+    history = subprocess.run([value['tools']['gitleaks']['path'], 'git', *scan_flags,
+                              '--log-opts=' + state['admission']['baseline'], str(task.root)],
+                             capture_output=True, timeout=30, env=environment)
+    require(history.returncode == 0, 'baseline_history_security_scan_failed')
+    diff = git(path, 'diff', '--binary') + files[task.spec['test']]
+    scan = subprocess.run([value['tools']['gitleaks']['path'], 'stdin', *scan_flags],
+                          input=diff, capture_output=True, timeout=30, env=environment)
+    require(scan.returncode == 0, 'candidate_security_scan_failed')
+    git(path, '-c', 'core.hooksPath=NUL', 'add', '--', *changed)
+    require(set(git(path, 'diff', '--cached', '--name-only').decode().splitlines()) == set(changed),
+            'unexpected_staged_path')
+    for name in changed:
+        require(git(path, 'show', ':' + name) == files[name], 'staged_bytes_changed')
+    tree = git(path, 'write-tree').decode().strip()
+    state.update(status='commit_prepared', expected_tree=tree, worktree=str(path), branch=branch,
+                 verified_inventory={name: digest(files[name]) for name in changed},
+                 security={'diff_sha256': digest(diff), 'rules_sha256': digest(scan_config.read_bytes()),
+                           'scan': 'pass', 'history_scan': 'pass',
+                           'stdout_sha256': digest(scan.stdout), 'stderr_sha256': digest(scan.stderr)})
+    atomic_json(run.directory / 'state.json', state)
+    return commit_prepared(run, value, state)
+
+
+def delivery_report(run, state):
+    atomic_json(run.directory / 'report.json', state)
+    (run.directory / 'pr-description.txt').write_text(
+        'Addresses the approved scope from ' + run.url + '\n'
+        'Candidate ' + state['candidate_sha256'] + '\n'
+        'Local commit ' + state['commit'] + '\n' +
+        ('Focused, standalone, review and security checks passed; full integration pending.\n'
+         if state['status'] == 'SCOPED_VERIFIED' else
+         'Focused, standalone, repository, review and security checks passed.\n'),
+        encoding='utf-8')
+
+
+def revalidate_scoped_candidate(run, value, state):
+    """Reconstruct the exact candidate and validate retained deterministic results."""
+    require(admitted(run.url, value) == state['admission'], 'original_admission_changed')
+    _, task = github.resolve(run.url)
+    require(isinstance(task, consumer.ConsumerTask), 'issue_not_admitted')
+    task.selector['comparison'] = 'type_sensitive'
+    phase, receipt = task.current()
+    require(phase is not None and receipt['run_id'] == state['provenance_run']
+            and receipt['candidate_sha256'] == state['candidate_sha256']
+            and receipt['execution'] == 'executable_pass', 'original_candidate_changed')
+    task.verify_acceptance(phase, receipt)
+    verification = state['verification']
+    scoped = value['verification']['kind'] == 'python314-unittest-scoped'
+    expected_checks = ['standalone-red', 'standalone-green'] + ([] if scoped else ['repository'])
+    require(verification['candidate_sha256'] == receipt['candidate_sha256']
+            and verification.get('qualification') == ('scoped' if scoped else 'repository')
+            and verification['configuration_sha256'] == digest(consumer.encode(value['verification']))
+            and [x['check'] for x in verification['checks']] == expected_checks,
+            'original_verification_changed')
+    for observation in verification['checks']:
+        count = value['verification']['expected_tests'] if observation['check'] == 'repository' else 1
+        require(observation['exit_code'] == 0 and observation['tests'] == count,
+                'original_verification_changed')
+        for stream in ('stdout', 'stderr'):
+            fingerprint = observation[stream + '_sha256']
+            require(re.fullmatch(r'[a-f0-9]{64}', fingerprint), 'original_verification_changed')
+            path = task.directory / ('ordinary-' + observation['check'] + '.' + fingerprint + '.' + stream + '.txt')
+            data = path.read_bytes()
+            require(digest(data) == fingerprint, 'original_verification_changed')
+            if stream == 'stdout':
+                require(re.search(rb'^verified_tests=' + str(count).encode() + rb'\r?$', data, re.M),
+                        'original_verification_changed')
+    files = repository_files(task.root, state['admission']['baseline'])
+    for name, expected in receipt['candidate_inventory'].items():
+        if expected is not None:
+            content = (lite.STORE / receipt['run_id'] / 'scratch' / name).read_bytes()
+            require(digest(content) == expected, 'original_candidate_changed')
+            files[name] = content
+    require(digest(consumer.encode({p: digest(b) for p, b in files.items()}))
+            == verification['snapshot_sha256'], 'original_candidate_changed')
+    return task, receipt, files
+
+
+def finish_cloud_delivery(run, value, state):
+    """Resume accepted cloud review without another model dispatch."""
+    require(value['review'].get('kind') == 'cloud' and state['status'] == 'cloud_review_accepted',
+            'cloud_review_not_accepted')
+    check_delivery_review(run, state)
+    task, receipt, files = revalidate_scoped_candidate(run, value, state)
+    request = cloud_review_request(run, task, receipt, state['verification'],
+                                   state['admission'], state['capability_sha256'])
+    current, fingerprint = document(run.directory / 'cloud-review-request.json')
+    require(fingerprint == state['cloud_request_sha256'] and current == request,
+            'cloud_review_binding_changed')
+    preflight(value)
+    commit = materialize_and_commit(task, receipt, files, run, value, state)
+    status = ('SCOPED_VERIFIED' if value['verification']['kind'] == 'python314-unittest-scoped'
+              else 'READY_FOR_INTEGRATION')
+    state.update(status=status, stage='delivered', commit=commit)
+    atomic_json(run.directory / 'state.json', state)
+    delivery_report(run, state)
+    return state
+
+
+def submit_cloud_review(run, report_path):
+    """Admit a fresh-context review under the existing owner-approved capability."""
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(run.directory / 'state.lock', 'issue_busy'):
+        value, fingerprint = capability(run.home, run.runtime)
+        check_profile(value)
+        require(value['review'].get('kind') == 'cloud', 'cloud_review_not_approved')
+        with configuration(run.home, value):
+            state = run.status()
+            require(state['status'] == 'AWAITING_CLOUD_REVIEW'
+                    and state['capability_sha256'] == fingerprint, 'cloud_review_not_pending')
+            task, receipt, _ = revalidate_scoped_candidate(run, value, state)
+            expected = cloud_review_request(run, task, receipt, state['verification'], state['admission'], fingerprint)
+            request, request_hash = document(run.directory / 'cloud-review-request.json')
+            require(request_hash == state['cloud_request_sha256'] and request == expected,
+                    'cloud_review_binding_changed')
+            report, report_hash = document(report_path)
+            validate_cloud_report(report, request, request_hash)
+            response_path = run.directory / 'cloud-review-response.json'
+            raw = report_path.read_bytes()
+            require(digest(raw) == report_hash, 'cloud_review_binding_changed')
+            if response_path.exists():
+                require(response_path.read_bytes() == raw, 'cloud_review_already_recorded')
+            else:
+                consumer.save_new(response_path, raw)
+            state.update(review_evidence_sha256=report_hash, review_record='cloud-review-response.json',
+                         cloud_review_calls=1, cloud_review_usage=report['usage'],
+                         cloud_review_received_at_utc=datetime.now(timezone.utc).isoformat(),
+                         review={'candidate_sha256': report['candidate_sha256'], 'verdict': report['verdict'],
+                                 'origin': 'cloud', 'reviewer': report['reviewer']})
+            if report['verdict'] == 'reject':
+                state.update(status='BLOCKED', stage='review', reason='cloud_review_rejected')
+                atomic_json(run.directory / 'state.json', state)
+                return state
+            state.update(status='cloud_review_accepted', stage='review')
+            atomic_json(run.directory / 'state.json', state)
+            return finish_cloud_delivery(run, value, state)
+
+
+def external_proposal(run, delivery_commit, report_path):
+    """Prepare a non-authorizing continuation from retained evidence only."""
+    identity, source = Store(run.home).load('candidate', delivery_commit)
+    require(Path(__file__).resolve() == (source / 'scripts/windknot_verification.py').resolve(),
+            'external_runtime_changed')
+    value, capability_hash = capability(run.home, run.runtime)
+    check_profile(value)
+    state, state_hash = document(run.directory / 'state.json')
+    require(state.get('status') == 'BLOCKED' and state.get('reason') == 'review_adjudication_required'
+            and state.get('runtime') == run.runtime and state.get('url') == run.url
+            and state.get('capability_sha256') == capability_hash, 'external_original_state_invalid')
+    local_review, local_review_hash = document(run.directory / state['review_record'])
+    require(local_review_hash == state['review_evidence_sha256']
+            and local_review['verdict'] == state['review'] and state['review']['verdict'] == 'reject'
+            and state['review']['candidate_sha256'] == state['candidate_sha256']
+            and local_review['verification'] == state['verification'], 'original_review_changed')
+    require(report_path.is_absolute() and not any(link(p) for p in (report_path, *report_path.parents))
+            and report_path.is_file() and report_path.stat().st_size <= 65536, 'external_review_invalid')
+    report = report_path.read_bytes()
+    require(state['candidate_sha256'].encode() in report and b'Verdict: ACCEPT' in report
+            and b'/root/independent_review' in report and b'exact model identifier unavailable' in report,
+            'external_review_invalid')
+    with configuration(run.home, value):
+        require(admitted(run.url, value) == state['admission'], 'original_admission_changed')
+        _, task = github.resolve(run.url)
+        require(isinstance(task, consumer.ConsumerTask), 'issue_not_admitted')
+        task.selector['comparison'] = 'type_sensitive'
+        phase, receipt = task.current()
+        require(phase is not None and receipt['run_id'] == state['provenance_run']
+                and receipt['candidate_sha256'] == state['candidate_sha256']
+                and receipt['execution'] == 'executable_pass', 'original_candidate_changed')
+        task.verify_acceptance(phase, receipt)
+        original_response = (lite.STORE / '_reviews' /
+                             (local_review['usage']['response_sha256'] + '.response.json')).read_bytes()
+        original_prompt = (lite.STORE / '_reviews' /
+                           (local_review['usage']['prompt_sha256'] + '.prompt.json')).read_bytes()
+        require(digest(original_response) == local_review['usage']['response_sha256']
+                and lite.strict_json(original_response) == state['review']
+                and digest(original_prompt) == local_review['usage']['prompt_sha256'], 'original_review_changed')
+        verification = state['verification']
+        require(verification['candidate_sha256'] == receipt['candidate_sha256']
+                and verification.get('qualification') == 'scoped'
+                and verification['configuration_sha256'] == digest(consumer.encode(value['verification']))
+                and [x['check'] for x in verification['checks']] == ['standalone-red', 'standalone-green'],
+                'original_verification_changed')
+        for observation in verification['checks']:
+            require(observation['exit_code'] == 0 and observation['tests'] == 1,
+                    'original_verification_changed')
+            for stream in ('stdout', 'stderr'):
+                fingerprint = observation[stream + '_sha256']
+                require(re.fullmatch(r'[a-f0-9]{64}', fingerprint), 'original_verification_changed')
+                path = task.directory / ('ordinary-' + observation['check'] + '.' + fingerprint + '.' + stream + '.txt')
+                data = path.read_bytes()
+                require(digest(data) == fingerprint, 'original_verification_changed')
+                if stream == 'stdout':
+                    require(re.search(rb'^verified_tests=1\r?$', data, re.M), 'original_verification_changed')
+        files = repository_files(task.root, state['admission']['baseline'])
+        for name, expected in receipt['candidate_inventory'].items():
+            if expected is not None:
+                content = (lite.STORE / receipt['run_id'] / 'scratch' / name).read_bytes()
+                require(digest(content) == expected, 'original_candidate_changed')
+                files[name] = content
+        require(digest(consumer.encode({p: digest(b) for p, b in files.items()}))
+                == verification['snapshot_sha256'], 'original_candidate_changed')
+    return {'version': 1, 'url': run.url, 'original_runtime': run.runtime,
+            'delivery_runtime': identity, 'original_capability_sha256': capability_hash,
+            'original_state_sha256': state_hash, 'original_review_record': state['review_record'],
+            'original_review_sha256': local_review_hash, 'admission': state['admission'],
+            'approved_scope': task.spec,
+            'candidate_sha256': state['candidate_sha256'], 'provenance_run': state['provenance_run'],
+            'verification': state['verification'],
+            'review': {'path': str(report_path), 'sha256': digest(report),
+                       'verdict': 'accept', 'reviewer': 'Codex agent /root/independent_review',
+                       'model_identifier': None, 'method': 'independent manual review; no test execution',
+                       'disclosure': 'A non-enum spec without maxLength may accept a valid string where the baseline raised KeyError; the approved scope enforces a supplied maximum.'},
+            'integration_profile': value['verification'],
+            'authority': 'trusted local operator; host Docker daemon accessible during integration'}
+
+
+def external_run(run, proposal_hash):
+    require(re.fullmatch(r'[a-f0-9]{64}', proposal_hash), 'external_proposal_invalid')
+    run.directory = consumer.safe(run.directory / 'continuations' / proposal_hash)
+    return run
+
+
+def external_approve(run, proposal, confirm):
+    raw = encode(proposal) + b'\n'
+    fingerprint = digest(raw)
+    print(json.dumps({'status': 'proposal_only', 'proposal_sha256': fingerprint,
+                      'proposal': proposal}, indent=2), flush=True)
+    require(confirm(fingerprint), 'owner_approval_denied')
+    fresh = external_proposal(run, proposal['delivery_runtime']['commit'], Path(proposal['review']['path']))
+    require(fresh == proposal, 'external_proposal_changed')
+    external_run(run, fingerprint)
+    run.directory.mkdir(parents=True, exist_ok=False)
+    atomic_json(run.directory / 'proposal.json', proposal)
+    import pwd
+    require(os.getuid() == os.geteuid(), 'operator_identity_mismatch')
+    atomic_json(run.directory / 'approval.json', {'proposal_sha256': fingerprint,
+                'candidate_sha256': proposal['candidate_sha256'],
+                'operator': {'uid': os.getuid(), 'name': pwd.getpwuid(os.getuid()).pw_name},
+                'time': datetime.now(timezone.utc).isoformat()})
+    return fingerprint
+
+
+def external_resume(run, fingerprint):
+    original = IssueRun(run.home, run.url, run.runtime)
+    external_run(run, fingerprint)
+    proposal, actual = document(run.directory / 'proposal.json')
+    require(actual == fingerprint, 'external_proposal_changed')
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(run.directory / 'state.lock', 'issue_busy'):
+        value, capability_hash = capability(run.home, run.runtime)
+        with configuration(run.home, value):
+            state = run.status()
+            if state['status'] == 'commit_prepared':
+                head = commit_prepared(run, value, state)
+                state.update(status='SCOPED_VERIFIED', stage='delivered', commit=head)
+                atomic_json(run.directory / 'state.json', state)
+                delivery_report(run, state)
+                return state
+            if state['status'] != 'pending':
+                return state
+            fresh = external_proposal(original, proposal['delivery_runtime']['commit'],
+                                      Path(proposal['review']['path']))
+            require(fresh == proposal, 'external_proposal_changed')
+            state = {'url': run.url, 'runtime': run.runtime, 'admission': proposal['admission'],
+                     'capability_sha256': capability_hash, 'candidate_sha256': proposal['candidate_sha256'],
+                     'verification': proposal['verification'], 'provenance_run': proposal['provenance_run'],
+                     'external_continuation': fingerprint,
+                     'review': {'candidate_sha256': proposal['candidate_sha256'], 'verdict': 'accept',
+                                'origin': 'owner-approved external review',
+                                'reviewer': proposal['review']['reviewer'], 'model_identifier': None}}
+            check_delivery_review(run, state)
+            preflight(value)
+            _, task = github.resolve(run.url)
+            phase, receipt = task.current()
+            require(receipt['candidate_sha256'] == state['candidate_sha256'], 'original_candidate_changed')
+            files = repository_files(task.root, state['admission']['baseline'])
+            for name, expected in receipt['candidate_inventory'].items():
+                if expected is not None:
+                    data = (lite.STORE / receipt['run_id'] / 'scratch' / name).read_bytes()
+                    require(digest(data) == expected, 'original_candidate_changed')
+                    files[name] = data
+            commit = materialize_and_commit(task, receipt, files, run, value, state)
+            state.update(status='SCOPED_VERIFIED', stage='delivered', commit=commit)
+            atomic_json(run.directory / 'state.json', state)
+            delivery_report(run, state)
+            return state
+
+
+TRUSTED_INTEGRATION_DRIVER = r'''import json,os,pathlib,sys,unittest
+assert sys.version_info[:2] == (3, 14)
+root = pathlib.Path.cwd().resolve()
+sys.path.insert(0, str(root))
+config = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+import_root = (root / config['import_root']).resolve()
+assert import_root.is_relative_to(root)
+sys.path.insert(0, str(import_root))
+suite = unittest.defaultTestLoader.discover(str(root / 'tests'))
+def flatten(node):
+    for item in node:
+        if isinstance(item, unittest.TestSuite):
+            yield from flatten(item)
+        else:
+            yield item
+tests = list(flatten(suite))
+ids = [test.id() for test in tests]
+assert len(ids) == len(set(ids)) and sorted(ids) == config['test_ids'], 'test inventory mismatch'
+result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(tests))
+skipped = {test.id(): reason for test, reason in result.skipped}
+assert len(skipped) == len(result.skipped), 'duplicate skipped tests'
+assert result.testsRun == len(ids) and result.wasSuccessful() and not result.expectedFailures, 'suite failed'
+assert skipped == config['allowed_skips'], 'unexpected or missing skips'
+print('windknot_integration_tests=' + str(result.testsRun), flush=True)
+print('windknot_integration_skips=' + str(len(skipped)), flush=True)
+'''
+
+
+def integration_environment(value, inherited):
+    """Make the approved tools available by name to trusted integration tests."""
+    environment = inherited.copy()
+    directories = []
+    approved = {}
+    for name in ('docker', 'gitleaks'):
+        tool = value['tools'][name]
+        path = Path(tool['path'])
+        require(path.is_absolute() and not any(link(p) for p in (path, *path.parents))
+                and path.is_file() and digest(path.read_bytes()) == tool['sha256'],
+                'trusted_tool_missing_or_changed')
+        approved[name] = path.resolve()
+        directory = str(path.parent)
+        if directory not in directories:
+            directories.append(directory)
+    environment['PATH'] = os.pathsep.join([*directories, inherited.get('PATH', '')])
+    for name, expected in approved.items():
+        selected = shutil.which(name, path=environment['PATH'])
+        require(selected is not None and Path(selected).resolve() == expected,
+                'trusted_tool_resolution_changed')
+    return environment
+
+
+def trusted_integration(run):
+    """Run candidate tests with operator authority; this is not a sandbox."""
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(run.directory / 'state.lock', 'issue_busy'):
+        state = run.status()
+        require(state['status'] == 'SCOPED_VERIFIED', 'scoped_candidate_required')
+        value, fingerprint = capability(run.home, run.runtime)
+        profile = check_profile(value)
+        require(profile['kind'] == 'python314-unittest-scoped', 'scoped_profile_required')
+        require(sys.version_info[:2] == (3, 14), 'trusted_python314_required')
+        source = Path(state['worktree'])
+        with TemporaryDirectory(prefix='windknot-integration-') as tmp:
+            base = Path(tmp)
+            checkout = base / 'candidate'
+            clone = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', 'clone',
+                                    '--no-local', '--no-checkout', str(source), str(checkout)],
+                                   capture_output=True, timeout=120)
+            require(clone.returncode == 0, 'integration_checkout_failed')
+            git(checkout, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', state['commit'])
+            require(git(checkout, 'rev-parse', 'HEAD^{tree}').decode().strip() == state['expected_tree']
+                    and not git(checkout, 'status', '--porcelain=v1', '-z'), 'integration_checkout_changed')
+            config = base / 'integration-config.json'
+            config.write_bytes(consumer.encode({'import_root': profile['import_root'],
+                                                'test_ids': profile['test_ids'],
+                                                'allowed_skips': profile['allowed_skips']}))
+            environment = integration_environment(value, os.environ)
+            environment['WINDKNOT_DOCKER_SLICE'] = '1'
+            environment.pop('WINDKNOT_LIVE_OPENCODE', None)
+            environment.pop('WINDKNOT_SLICE_EVIDENCE', None)
+            result = subprocess.run([sys.executable, '-I', '-B', '-c', TRUSTED_INTEGRATION_DRIVER, str(config)],
+                                    cwd=checkout, env=environment, capture_output=True, timeout=3600)
+            # Preserve failed output too, without granting readiness.
+            (run.directory / 'integration.stdout').write_bytes(result.stdout)
+            (run.directory / 'integration.stderr').write_bytes(result.stderr)
+            require(result.returncode == 0, 'trusted_integration_failed')
+            require(git(checkout, 'rev-parse', 'HEAD').decode().strip() == state['commit']
+                    and git(checkout, 'rev-parse', 'HEAD^{tree}').decode().strip() == state['expected_tree']
+                    and not git(checkout, 'status', '--porcelain=v1', '-z'), 'integration_checkout_changed')
+            require(run.status() == state, 'integration_candidate_changed')
+            evidence = {'status': 'pass', 'commit': state['commit'], 'tree': state['expected_tree'],
+                        'capability_sha256': fingerprint,
+                        'configuration_sha256': digest(consumer.encode(profile)),
+                        'driver_sha256': digest(TRUSTED_INTEGRATION_DRIVER.encode()),
+                        'python': sys.version, 'tests': len(profile['test_ids']),
+                        'allowed_skips': profile['allowed_skips'],
+                        'authority': 'trusted local operator; host Docker daemon accessible',
+                        'stdout_sha256': digest(result.stdout), 'stderr_sha256': digest(result.stderr)}
+            atomic_json(run.directory / 'integration.json', evidence)
+            state.update(status='READY_FOR_INTEGRATION', stage='integration_qualified',
+                         integration_sha256=digest((run.directory / 'integration.json').read_bytes()))
+            atomic_json(run.directory / 'state.json', state)
+            delivery_report(run, state)
+            return state
+
+
+def python314_inventory_preflight(run, value, admission):
+    """Fail before inference when the exact approved baseline suite cannot run."""
+    from lite_profiles import snapshot
+    profile = value['verification']
+    files = repository_files(policy.repository_root(admission['repository']), admission['baseline'])
+    require(digest(consumer.encode({p: digest(b) for p, b in files.items()}))
+            == value['baseline_inventory_sha256'], 'repository_inventory_changed')
+    require('_check_consumer.py' not in files and '_verification.json' not in files,
+            'reserved_verifier_path')
+    windows_skips = profile['kind'] == 'python314-unittest-nested-linux-windows-skips'
+    files['_check_consumer.py'] = PY314_WINDOWS_INVENTORY_DRIVER if windows_skips else PY314_INVENTORY_DRIVER
+    config = {key: profile[key] for key in ('import_root', 'module', 'source', 'test_ids', 'regression_test_id')}
+    if windows_skips:
+        config['allowed_skips'] = profile['allowed_skips']
+    files['_verification.json'] = consumer.encode(config)
+    with TemporaryDirectory(dir=run.directory) as tmp:
+        location = Path(tmp) / 'snapshot'
+        snapshot(location, files)
+        code, stdout, stderr = consumer.offline(location, 'inventory', profile['image'],
+                                                isolated=True, repository_image=True)
+    consumer.save_log(run.directory, 'inventory-preflight', 'stdout', stdout)
+    consumer.save_log(run.directory, 'inventory-preflight', 'stderr', stderr)
+    skipped = re.search(rb'^inventory_skips=([0-9]+)\r?$', stdout, re.M)
+    require(skipped is not None, 'test_inventory_preflight_failed')
+    expected_skips = len(profile['allowed_skips']) if windows_skips else 0
+    require(int(skipped.group(1)) == expected_skips, 'required_tests_skipped_before_inference')
+    require(code == 0, 'test_inventory_preflight_failed')
+
+
+def progress_issue(run, implementation_client=None, reviewer_client=None):
+    """Finite deterministic issue driver. Dependency injection is used only by tests."""
+    value, fingerprint = capability(run.home, run.runtime)
+    with configuration(run.home, value):
+        admission = admitted(run.url, value)
+        check_profile(value)  # No model dispatch when a required verifier is unavailable.
+        preflight(value)
+        run.directory.mkdir(parents=True, exist_ok=True)
+        with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+                lock(run.directory / 'state.lock', 'issue_busy'):
+            if value['verification']['kind'] in ('python314-unittest-nested',
+                                                  'python314-unittest-nested-linux-windows-skips'):
+                python314_inventory_preflight(run, value, admission)
+            state = run.status()
+            if state['status'] == 'approved':
+                require(state.get('admission') == admission
+                        and state.get('capability_sha256') == fingerprint, 'issue_approval_changed')
+            if state['status'] not in ('pending', 'approved'):
+                require(state.get('admission') == admission
+                        and state.get('capability_sha256') == fingerprint, 'issue_approval_changed')
+                if state['status'] == 'commit_prepared':
+                    head = commit_prepared(run, value, state)
+                    status = ('SCOPED_VERIFIED' if value['verification']['kind'] == 'python314-unittest-scoped'
+                              else 'READY_FOR_INTEGRATION')
+                    state.update(status=status, stage='delivered', commit=head)
+                    delivery_report(run, state)
+                    atomic_json(run.directory / 'state.json', state)
+                if state['status'] == 'cloud_review_accepted':
+                    return finish_cloud_delivery(run, value, state)
+                if state['status'] == 'running':
+                    state.update(status='BLOCKED', reason='interrupted_effect_completion_unknown')
+                    atomic_json(run.directory / 'state.json', state)
+                return state
+            state = {'url': run.url, 'status': 'running', 'runtime': run.runtime,
+                     'admission': admission, 'capability_sha256': fingerprint,
+                     'cloud_calls': 0, 'review_calls': 0, 'review_usage': [],
+                     'dispatch_mode': 'scripted' if implementation_client is not None else 'local'}
+            atomic_json(run.directory / 'state.json', state)
+            try:
+                _, task = github.resolve(run.url)
+                require(isinstance(task, consumer.ConsumerTask), 'issue_not_admitted')
+                task.deterministic_tests = True
+                task.symbol_replacement = value['verification'].get('symbol_replacement') is True
+                task.engineer_digest = value['engineer_digest']
+                task.client = implementation_client
+                task.selector['comparison'] = 'type_sensitive'
+                state.update(stage='focused', proposal=task.proposal)
+                atomic_json(run.directory / 'state.json', state)
+                outcome = task.progress()
+                state['initial_focused'] = outcome
+                if outcome['next_action'] != 'complete':
+                    reasons = [row.get('reason') for row in outcome.get('tasks', [])
+                               if isinstance(row.get('reason'), str)
+                               and row['reason'].isidentifier()]
+                    require(not reasons, reasons[0] if reasons else 'focused_execution_blocked')
+                require(outcome['next_action'] == 'complete', 'focused_execution_blocked')
+                phase, receipt = task.current()
+                state['stage'] = 'repository'
+                files, verification = ordinary_checks(task, receipt, value, admission['baseline'])
+                if 'failure' in verification:
+                    require(phase != 'repair', 'executable_repair_exhausted')
+                    receipt = repository_repair(
+                        task, receipt, verification, implementation_client or
+                        lite.Ollama(expected_digest=value['engineer_digest']))
+                    files, verification = ordinary_checks(task, receipt, value, admission['baseline'])
+                    require('failure' not in verification, 'executable_repair_exhausted')
+                if value['review'].get('kind') == 'cloud':
+                    request = cloud_review_request(run, task, receipt, verification, admission, fingerprint)
+                    require(len(encode(request)) + 1 <= 65536, 'cloud_review_request_too_large')
+                    path = run.directory / 'cloud-review-request.json'
+                    require(not path.exists(), 'cloud_review_request_exists')
+                    atomic_json(path, request)
+                    state.update(status='AWAITING_CLOUD_REVIEW', stage='review',
+                                 candidate_sha256=receipt['candidate_sha256'], verification=verification,
+                                 provenance_run=receipt['run_id'], cloud_request_sha256=digest(path.read_bytes()),
+                                 cloud_review_request=str(path),
+                                 cloud_review_requested_at_utc=datetime.now(timezone.utc).isoformat(),
+                                 engineering_calls=receipt['consumed_calls'],
+                                 reserved_generation=receipt['reserved_generation'])
+                    atomic_json(run.directory / 'state.json', state)
+                    return state
+                for attempt in range(2):
+                    _, fresh = capability(run.home, run.runtime)
+                    require(fresh == fingerprint, 'issue_approval_changed')
+                    state['stage'] = 'review'
+                    state['review_calls'] += 1
+                    state['candidate_sha256'] = receipt['candidate_sha256']
+                    atomic_json(run.directory / 'state.json', state)  # Reserve before dispatch.
+                    verdict, usage = review_candidate(task, receipt, verification, value, reviewer_client)
+                    atomic_json(run.directory / ('review-' + str(attempt) + '.json'),
+                                {'verdict': verdict, 'usage': usage, 'verification': verification})
+                    state['review_usage'].append(usage)
+                    state['review_record'] = 'review-' + str(attempt) + '.json'
+                    state['review_evidence_sha256'] = digest(
+                        (run.directory / state['review_record']).read_bytes())
+                    if verdict['verdict'] == 'accept':
+                        break
+                    if value['verification'].get('review_on_reject') == 'stop':
+                        state.update(verification=verification, review=verdict,
+                                     provenance_run=receipt['run_id'])
+                        raise ValueError('review_adjudication_required')
+                    require(attempt == 0 and len(verdict['findings']) == 1,
+                            'review_repair_exhausted')
+                    finding = verdict['findings'][0]
+                    proof = {'review_id': task.proposal + '-review', 'finding_id': finding['id'],
+                             'candidate_sha256': receipt['candidate_sha256']}
+                    evidence_path = run.directory / 'review-repair-evidence.json'
+                    atomic_json(evidence_path, proof)
+                    reference = consumer.register_evidence(evidence_path)
+                    repair = task.policy('implementation', None)
+                    repair['parent'] = {key: receipt[key] for key in ('run_id', 'candidate_sha256')}
+                    repair['tasks'][0]['allowed_edits'][task.spec['source']]['base_sha256'] = (
+                        receipt['candidate_inventory'][task.spec['source']])
+                    run_id = task.proposal + '-review-repair'
+                    repair['tasks'][0].update(
+                        id=run_id, stage='review_repair',
+                        parent_task_id=receipt['tasks'][0]['id'],
+                        failure=finding['detail'], evidence={**proof,
+                                                          'sha256': reference['evidence_sha256']})
+                    repair_path = run.directory / 'review-repair-contract.json'
+                    atomic_json(repair_path, repair)
+                    receipt = lite.run(repair_path, run_id,
+                                       implementation_client or lite.Ollama(expected_digest=value['engineer_digest']))
+                    require(receipt['status'] == 'static_candidate', 'review_repair_failed')
+                    # New evidence location prevents reuse of an earlier executable repair.
+                    task.directory = run.directory / 'review-repair-checks'
+                    task.directory.mkdir()
+                    task.evaluate('repair', receipt)
+                    require(lite.resume(run_id)['execution'] == 'executable_pass',
+                            'review_repair_focused_failure')
+                    files, verification = ordinary_checks(task, receipt, value, admission['baseline'])
+                    require('failure' not in verification, 'review_repair_repository_failure')
+                require(verdict['verdict'] == 'accept'
+                        and verdict['candidate_sha256'] == receipt['candidate_sha256'],
+                        'review_not_accepted')
+                state.update(candidate_sha256=receipt['candidate_sha256'],
+                             verification=verification, review=verdict,
+                             provenance_run=receipt['run_id'],
+                             engineering_calls=receipt['consumed_calls'],
+                             reserved_generation=receipt['reserved_generation'])
+                _, fresh = capability(run.home, run.runtime)
+                require(fresh == fingerprint and admitted(run.url, value) == admission,
+                        'issue_approval_changed')
+                state['stage'] = 'commit'
+                commit = materialize_and_commit(task, receipt, files, run, value, state)
+                status = ('SCOPED_VERIFIED' if value['verification']['kind'] == 'python314-unittest-scoped'
+                          else 'READY_FOR_INTEGRATION')
+                state.update(status=status, stage='delivered', commit=commit)
+                delivery_report(run, state)
+            except (ValueError, OSError, KeyError, TypeError, AttributeError, Blocked,
+                    subprocess.SubprocessError) as exc:
+                reason = str(exc) if isinstance(exc, (ValueError, Blocked)) and str(exc).isidentifier() else 'issue_execution_failed'
+                state.update(status='BLOCKED', reason=reason)
+            except Exception:
+                state.update(status='BLOCKED', reason='internal_failure')
+            atomic_json(run.directory / 'state.json', state)
+            return state
+
+def diagnose(home, runtime):
+    """Check approved dependencies without inference or changing persistent state."""
+    failures = []
+    def check(name, operation):
+        try:
+            operation()
+            print(name + ': OK')
+        except (ValueError, OSError, KeyError, TypeError, AttributeError,
+                Blocked, subprocess.SubprocessError) as error:
+            reason = str(error) if isinstance(error, (ValueError, Blocked)) and str(error).isidentifier() else 'unavailable'
+            failures.append(name)
+            print(name + ': BLOCKED ' + reason)
+
+    value = None
+    def approval():
+        nonlocal value
+        value, _ = capability(home, runtime)
+    check('capability', approval)
+    if value is not None:
+        check('verification profile and review approval', lambda: check_profile(value))
+        def tools():
+            with TemporaryDirectory(prefix='windknot-doctor-') as tmp:
+                previous = consumer.DOCKER_CONFIG
+                try:
+                    consumer.DOCKER_CONFIG = Path(tmp) / 'docker'
+                    preflight(value)
+                finally:
+                    consumer.DOCKER_CONFIG = previous
+        check('trusted tools and verifier image', tools)
+    else:
+        print('trusted tools and verifier image: BLOCKED approve a consumer capability first')
+
+    def model():
+        tags = lite.Ollama().request('GET', '/api/tags', timeout=3)['models']
+        matches = [m for m in tags if m.get('name') == lite.MODEL
+                   and not m.get('remote_host') and not m.get('remote_model')]
+        require(len(matches) == 1 and re.fullmatch(r'[a-f0-9]{64}', matches[0].get('digest', '')),
+                'local_model_unavailable')
+        require(value is not None, 'model_identity_not_approved')
+        require(matches[0]['digest'] == value.get('engineer_digest')
+                and (value.get('review', {}).get('kind') == 'cloud'
+                     or matches[0]['digest'] == value.get('review', {}).get('digest')),
+                'model_identity_mismatch')
+    check('Ollama and model identity', model)
+    if failures:
+        print('Review the approved capability, local Ollama service, trusted tool hashes and pinned image before running an issue.')
+    return 1 if failures else 0
+
+
+def enrollment_proposal(root, url, runtime, scope=None, local_path=None, python314_inventory=None,
+                        allow_linux_windows_skips=False, scoped_verification=False):
+    """Discover immutable inputs only; this result grants no authority."""
+    require(root.is_absolute() and not any(link(p) for p in (root, *root.parents)),
+            'linked_or_relative_repository_root')
+    root = root.resolve(strict=True)
+    engine = lite.ROOT.resolve()
+    require(not root.is_relative_to(engine) and not engine.is_relative_to(root),
+            'trusted_engine_overlaps_target')
+    require(Path(git(root, 'rev-parse', '--show-toplevel').decode().strip()).resolve() == root,
+            'repository_root_mismatch')
+    require(not git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'),
+            'consumer_baseline_dirty')
+    local = local_requirement(local_path) if local_path is not None else None
+    if local is not None:
+        require(url in (None, local['url']), 'local_requirement_identity_mismatch')
+        canonical = local['url']
+        identity, number = github.issue_identity(canonical)
+        remote = None
+    else:
+        identity, number = github.issue_identity(url)
+        require(not identity.startswith('local:'), 'local_requirement_not_bound')
+        canonical = github.canonical_issue_url(identity, number)
+        require(url == canonical, 'noncanonical_issue_url')
+        remote = git(root, 'remote', 'get-url', 'origin').decode().strip()
+        allowed = (f'https://github.com/{identity}', f'https://github.com/{identity}.git',
+                   f'git@github.com:{identity}', f'git@github.com:{identity}.git')
+        require(remote.lower() in allowed, 'repository_remote_issue_mismatch')
+    baseline = git(root, 'rev-parse', 'HEAD').decode().strip()
+    require(re.fullmatch(r'[a-f0-9]{40}', baseline) is not None, 'baseline_not_pinned')
+    files = repository_files(root, baseline)
+    issue = local['requirements'] if local is not None else github.fetch_issue(canonical)
+    tags = lite.Ollama().request('GET', '/api/tags', timeout=3)['models']
+    models = [entry for entry in tags if entry.get('name') == lite.MODEL
+              and not entry.get('remote_host') and not entry.get('remote_model')]
+    require(len(models) == 1 and re.fullmatch(r'[a-f0-9]{64}', models[0].get('digest', '')),
+            'local_model_unavailable')
+    inventory = {path: digest(data) for path, data in files.items()}
+    scope_options = []
+    for path, data in sorted(files.items()):
+        name = Path(path)
+        if (len(name.parts) != 1 or name.suffix != '.py' or not name.stem.isidentifier()
+                or name.stem in sys.stdlib_module_names or len(data) > 32768):
+            continue
+        try:
+            from lite_profiles import checked_source
+            _, tree = checked_source(path, data)
+        except (ValueError, SyntaxError, UnicodeError):
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and not node.decorator_list:
+                signature = ast.unparse(node.args)
+                if len(scope_options) >= 200 or len(signature) > 1000:
+                    continue
+                scope_options.append({'source': path, 'source_sha256': inventory[path],
+                                      'module': name.stem, 'symbol': node.name,
+                                      'signature': signature,
+                                      'selector': policy.LITERAL_SELECTOR, 'import_root': '.',
+                                      'status': 'requires_owner_scope_and_cases'})
+    require(git(root, 'rev-parse', 'HEAD').decode().strip() == baseline
+            and not git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
+            and (remote is None or git(root, 'remote', 'get-url', 'origin').decode().strip() == remote),
+            'repository_changed_during_enrollment')
+    if local is not None:
+        require(local_requirement(local_path) == local, 'local_requirement_changed')
+    proposed_scope = None
+    if scope is not None:
+        require(isinstance(scope, dict), 'invalid_scope_policy')
+        spec = policy.scope_policy({'scopes': {'proposed': scope}}, 'proposed')
+        require(spec['selector'] == policy.LITERAL_SELECTOR, 'unsupported_slice_scope')
+        from lite_profiles import checked_source, scoped_path
+        for path in (spec['source'], *spec['context']):
+            source = scoped_path(root, path)
+            require(source.stat().st_size <= 32768, 'input_too_large')
+            data = source.read_bytes()
+            require(path in inventory and digest(data) == inventory[path], 'repository_changed_during_enrollment')
+            _, tree = checked_source(path, data)
+            if path == spec['source']:
+                require(sum(isinstance(node, ast.FunctionDef) and node.name == spec['symbol']
+                            and not node.decorator_list for node in tree.body) == 1,
+                        'approved_symbol_missing')
+        total = 0
+        for name in spec.get('runtime_dependencies', []):
+            source = scoped_path(root, name)
+            require(source.stat().st_size <= 4 * 1024 * 1024, 'runtime_dependency_too_large')
+            with source.open('rb') as stream:
+                data = stream.read(4 * 1024 * 1024 + 1)
+            total += len(data)
+            require(len(data) <= 4 * 1024 * 1024 and total <= 16 * 1024 * 1024 and name in inventory
+                    and digest(data) == inventory[name], 'runtime_dependency_changed')
+        scoped_path(root, spec['test'], test=True, absent=True)
+        proposed_scope = {'spec': spec, 'sha256': digest(consumer.encode(spec)),
+                          'status': 'validated_proposal_not_approved'}
+        require(git(root, 'rev-parse', 'HEAD').decode().strip() == baseline
+                and not git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'),
+                'repository_changed_during_enrollment')
+    verification = {'kind': 'python311-unittest', 'image': consumer.IMAGE,
+                    'driver_sha256': digest(REPOSITORY_DRIVER), 'expected_tests': None}
+    if proposed_scope is not None and spec['import_root'] not in ('', '.'):
+        verification.update(kind='python311-unittest-nested', driver_sha256=digest(NESTED_REPOSITORY_DRIVER),
+                            **{key: spec[key] for key in ('import_root', 'module', 'source')})
+    if python314_inventory is not None:
+        require(proposed_scope is not None and spec['import_root'] not in ('', '.')
+                and isinstance(python314_inventory, dict)
+                and set(python314_inventory) == {'baseline', 'test_ids'}
+                and python314_inventory['baseline'] == baseline, 'test_inventory_not_approved')
+        ids = python314_inventory['test_ids']
+        require(isinstance(ids, list) and ids and all(isinstance(item, str) and 0 < len(item) <= 300 for item in ids)
+                and ids == sorted(set(ids)), 'test_inventory_not_approved')
+        regression_id = Path(spec['test']).stem + '.ApprovedRegression.test_approved_behavior'
+        require(regression_id not in ids and len(ids) < 500, 'test_inventory_not_approved')
+        verification.update(kind='python314-unittest-nested', image=consumer.PY314_REPOSITORY_IMAGE,
+                            driver_sha256=digest(PY314_REPOSITORY_DRIVER),
+                            inventory_driver_sha256=digest(PY314_INVENTORY_DRIVER),
+                            test_ids=sorted([*ids, regression_id]), regression_test_id=regression_id)
+        if allow_linux_windows_skips:
+            require(set(LINUX_WINDOWS_SKIPS) <= set(ids), 'test_exclusions_not_approved')
+            verification.update(kind='python314-unittest-nested-linux-windows-skips',
+                driver_sha256=digest(PY314_WINDOWS_REPOSITORY_DRIVER),
+                inventory_driver_sha256=digest(PY314_WINDOWS_INVENTORY_DRIVER),
+                allowed_skips=dict(LINUX_WINDOWS_SKIPS))
+        if scoped_verification:
+            require(allow_linux_windows_skips, 'scoped_integration_exclusions_required')
+            verification.update(kind='python314-unittest-scoped',
+                                driver_sha256=digest(PY314_REPOSITORY_DRIVER),
+                                inventory_driver_sha256=digest(PY314_INVENTORY_DRIVER),
+                                integration_authority='trusted-local-operator-host-docker',
+                                symbol_replacement=True, review_on_reject='stop')
+    else:
+        require(not allow_linux_windows_skips and not scoped_verification, 'test_exclusions_not_approved')
+    result = {'status': 'proposal_only', 'authority': 'none', 'repository': identity,
+            'root': str(root), 'issue_url': canonical, 'issue_number': number,
+            'requirements': issue, 'requirements_sha256': digest(consumer.encode(issue)),
+            'baseline': baseline, 'inventory': inventory,
+            'scope_options': scope_options,
+            'proposed_scope': proposed_scope,
+            'baseline_inventory_sha256': digest(consumer.encode(inventory)),
+            'runtime': runtime, 'model': lite.MODEL, 'model_digest': models[0]['digest'],
+            'verification': verification,
+            'remaining_owner_inputs': ['scope and literal cases', 'expected test count',
+                'review qualification', 'trusted tool paths and hashes', 'commit author',
+                'authenticated capability approval']}
+    if local is not None:
+        result['local_requirement'] = {'path': local['path'], 'sha256': local['sha256']}
+    return result
+
+
+def capability_proposal(discovery, home, expected_tests, qualification_path,
+                        docker_path, gitleaks_path, author_name, author_email, cloud_review=False):
+    """Assemble exact proposed bytes without writing or approving them."""
+    require(discovery.get('status') == 'proposal_only' and discovery.get('authority') == 'none'
+            and isinstance(discovery.get('proposed_scope'), dict), 'validated_scope_required')
+    spec = discovery['proposed_scope']['spec']
+    require(discovery['proposed_scope']['sha256'] == digest(consumer.encode(spec)),
+            'proposed_scope_changed')
+    model = discovery['model_digest']
+    if cloud_review:
+        require(qualification_path is None, 'conflicting_review_profiles')
+        qualification_hash = None
+        review_profile = {'kind': 'cloud', 'provider': 'codex', 'fresh_context': True,
+                          'disclosure': 'approved_issue_scope_candidate_and_verification'}
+    else:
+        qualification, qualification_hash = document(qualification_path)
+        require(qualification == {'digest': model, 'role': 'independent-review',
+                                  'seeded_defects': 'pass', 'false_positives': 'pass'},
+                'reviewer_not_qualified')
+        review_profile = {'digest': model, 'fresh_context': True,
+                          'qualification': str(qualification_path), 'qualification_sha256': qualification_hash}
+    tools = {}
+    for name, path in (('docker', docker_path), ('gitleaks', gitleaks_path)):
+        require(path.is_absolute() and not any(link(p) for p in (path, *path.parents))
+                and path.is_file(), 'trusted_tool_missing_or_changed')
+        tools[name] = {'path': str(path), 'sha256': digest(path.read_bytes())}
+    tools['docker']['endpoint'] = 'unix:///var/run/docker.sock'
+    repo_id = 'consumer-' + digest(discovery['repository'].encode('ascii'))[:16]
+    scope_id = 'scope-' + discovery['proposed_scope']['sha256'][:16]
+    documents = {
+        'github': {'version': 1, 'repositories': {discovery['repository']: {
+            'repository': repo_id, 'issues': {str(discovery['issue_number']): {
+                'scopes': [scope_id], 'requirements_sha256': discovery['requirements_sha256']}}}}},
+        'roots': {repo_id: discovery['root']},
+        'policies': {'version': 1, 'repositories': {repo_id: {
+            'approval': 'owner-approval-required', 'scopes': {scope_id: spec}}}},
+    }
+    seed = {'discovery': discovery, 'documents': documents, 'expected_tests': expected_tests,
+            'qualification': str(qualification_path), 'qualification_sha256': qualification_hash,
+            'tools': tools, 'author': {'name': author_name, 'email': author_email}}
+    if cloud_review:
+        seed['review_profile'] = review_profile
+    proposal_id = digest(encode(seed))
+    directory = home / 'state' / 'enrollments' / proposal_id
+    registries = {name: {'path': str(directory / (name + '.json')),
+                         'sha256': digest(encode(value) + b'\n')}
+                  for name, value in documents.items()}
+    capability_value = {'version': 1, 'runtime': discovery['runtime'],
+        'baseline': discovery['baseline'], 'engineer_digest': model, 'registries': registries,
+        'baseline_inventory_sha256': discovery['baseline_inventory_sha256'],
+        'verification': {**discovery['verification'], 'expected_tests': expected_tests},
+        'tools': tools, 'review': review_profile,
+        'author': seed['author'], 'allow_local_commit': True}
+    if 'local_requirement' in discovery:
+        capability_value['local_requirement'] = discovery['local_requirement']
+    check_profile(capability_value)
+    return {'status': 'proposal_only', 'authority': 'none', 'proposal_id': proposal_id,
+            'issue_url': discovery['issue_url'], 'requirements_sha256': discovery['requirements_sha256'],
+            'scope_sha256': discovery['proposed_scope']['sha256'], 'documents': documents,
+            'capability': capability_value, 'capability_sha256': digest(encode(capability_value) + b'\n')}
+
+
+def approve_enrollment(home, candidate, initial_discovery, initial_proposal, refresh, confirm):
+    """Install a separately confirmed proposal under the owner's existing policy pin."""
+    proposal_hash = digest(encode(initial_proposal))
+    print(json.dumps({'discovery': initial_discovery, 'proposal': initial_proposal,
+                      'proposal_sha256': proposal_hash}, indent=2, allow_nan=False), flush=True)
+    require(confirm(initial_proposal['capability_sha256']), 'owner_approval_denied')
+    with lock(home / 'state.lock', 'runtime_state_busy_retry'):
+        identity, _ = Store(home).load('candidate', candidate)
+        require(identity['source_sha256'] == initial_proposal['capability']['runtime'],
+                'runtime_snapshot_identity_changed')
+        discovery, proposal = refresh()
+        require(discovery == initial_discovery and proposal == initial_proposal,
+                'enrollment_proposal_changed')
+        Store(home).load('candidate', candidate, identity)
+        owner, owner_hash = document(home / 'policy.json')
+        current, current_hash = document(home / 'consumer.json')
+        require(isinstance(owner, dict) and isinstance(current, dict)
+                and current == {} and owner.get('consumer_sha256') == current_hash,
+                'existing_consumer_approval_preserved')
+        directory = home / 'state' / 'enrollments' / proposal['proposal_id']
+        consumer.safe(directory.parent).mkdir(parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700)  # Never replace a previous proposal or receipt.
+        for name, data in proposal['documents'].items():
+            path = directory / (name + '.json')
+            atomic_json(path, data)
+            require(digest(path.read_bytes()) == proposal['capability']['registries'][name]['sha256'],
+                    'consumer_registry_changed')
+        import pwd  # Linux-only owner approval; other workflows remain cross-platform.
+        uid = os.getuid()
+        require(uid == os.geteuid(), 'operator_identity_mismatch')
+        operator = {'uid': uid, 'name': pwd.getpwuid(uid).pw_name}
+        receipt = {'schema': 1, 'proposal_sha256': proposal_hash, 'proposal_id': proposal['proposal_id'],
+                   'capability_sha256': proposal['capability_sha256'], 'operator': operator,
+                   'time': datetime.now(timezone.utc).isoformat(),
+                   'previous_policy_sha256': owner_hash, 'capability': proposal['capability']}
+        atomic_json(directory / 'proposal.json', proposal)
+        atomic_json(directory / 'discovery.json', discovery)
+        atomic_json(directory / 'approval.json', receipt)
+        # Preserve the exact previous policy before changing the authorization pin.
+        previous = (home / 'policy.json').read_bytes()
+        require(digest(previous) == owner_hash, 'owner_policy_changed')
+        with (directory / 'previous-policy.json').open('xb') as stream:
+            stream.write(previous)
+            stream.flush()
+            os.fsync(stream.fileno())
+        atomic_json(home / 'consumer.json', proposal['capability'])
+        require(digest((home / 'consumer.json').read_bytes()) == proposal['capability_sha256'],
+                'consumer_capability_changed')
+        atomic_json(home / 'policy.json', {**owner, 'consumer_sha256': proposal['capability_sha256']})
+        return receipt
+
+
+def interactive_confirmation(capability_hash):
+    require(sys.stdin.isatty() and sys.stdout.isatty(), 'interactive_owner_terminal_required')
+    with open('/dev/tty', 'r', encoding='utf-8') as terminal_in, \
+            open('/dev/tty', 'w', encoding='utf-8') as terminal_out:
+        terminal_out.write('\nType APPROVE ' + capability_hash + ' to grant the displayed capability; '
+                           'anything else denies: ')
+        terminal_out.flush()
+        return terminal_in.readline().strip() == 'APPROVE ' + capability_hash
+
+
+def proposed_scope(args):
+    fields = ('scope_source', 'scope_symbol', 'scope_test', 'requirement', 'test_requirement',
+              'regression_args', 'regression_baseline', 'regression_expected', 'compatibility')
+    supplied = [getattr(args, name) for name in fields]
+    dependencies = getattr(args, 'runtime_dependency', [])
+    require(not args.scope_file or (not any(value is not None for value in supplied) and not dependencies),
+            'conflicting_scope_inputs')
+    if args.scope_file:
+        return document(args.scope_file)[0]
+    if not any(value is not None for value in supplied) and not dependencies:
+        return None
+    require(all(value is not None for value in supplied), 'scope_inputs_missing')
+    result = {'source': args.scope_source, 'symbol': args.scope_symbol, 'test': args.scope_test,
+            'context': [], 'selector': policy.LITERAL_SELECTOR, 'requirement': args.requirement,
+            'test_requirement': args.test_requirement, 'attempts_per_task': 2,
+            'import_root': Path(args.scope_source).parent.as_posix(), 'module': Path(args.scope_source).stem,
+            'regression': {'args': lite.strict_json(args.regression_args),
+                           'baseline': lite.strict_json(args.regression_baseline),
+                           'expected': lite.strict_json(args.regression_expected)},
+            'compatibility': lite.strict_json(args.compatibility)}
+    if dependencies:
+        result['runtime_dependencies'] = dependencies
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('operation', choices=('run', 'run-status', 'resume', 'integrate', 'review-submit', 'diagnose', 'enroll-propose', 'enroll-approve',
+                                              'external-propose', 'external-approve', 'external-resume', 'external-status', 'external-integrate'))
+    parser.add_argument('url', nargs='?')
+    parser.add_argument('--home', type=Path, required=True)
+    parser.add_argument('--runtime', required=True)
+    parser.add_argument('--repository-root', type=Path)
+    parser.add_argument('--local-requirement', type=Path)
+    parser.add_argument('--scope-file', type=Path)
+    parser.add_argument('--runtime-dependency', action='append', default=[])
+    parser.add_argument('--python314-inventory', type=Path)
+    parser.add_argument('--allow-linux-windows-test-skips', action='store_true')
+    parser.add_argument('--scoped-verification', action='store_true')
+    parser.add_argument('--expected-tests', type=int)
+    parser.add_argument('--review-qualification', type=Path)
+    parser.add_argument('--cloud-review', action='store_true')
+    parser.add_argument('--review-file', type=Path)
+    parser.add_argument('--docker', type=Path)
+    parser.add_argument('--gitleaks', type=Path)
+    parser.add_argument('--author-name')
+    parser.add_argument('--author-email')
+    parser.add_argument('--candidate')
+    parser.add_argument('--execute-trusted-integration', action='store_true')
+    parser.add_argument('--delivery-commit')
+    parser.add_argument('--review-report', type=Path)
+    parser.add_argument('--proposal-sha256')
+    for flag in ('scope-source', 'scope-symbol', 'scope-test', 'requirement',
+                 'test-requirement', 'regression-args', 'regression-baseline',
+                 'regression-expected', 'compatibility'):
+        parser.add_argument('--' + flag)
+    args = parser.parse_args()
+    try:
+        if args.operation == 'diagnose':
+            return diagnose(args.home, args.runtime)
+        if args.operation in ('enroll-propose', 'enroll-approve'):
+            require(args.repository_root is not None and bool(args.url) != bool(args.local_requirement),
+                    'enrollment_inputs_missing_or_conflicting')
+            scope = proposed_scope(args)
+            inventory = document(args.python314_inventory)[0] if args.python314_inventory else None
+            discovery = enrollment_proposal(args.repository_root, args.url, args.runtime, scope,
+                                            args.local_requirement, inventory, args.allow_linux_windows_test_skips,
+                                            args.scoped_verification)
+            capability_inputs = (args.expected_tests, args.review_qualification, args.docker,
+                                 args.gitleaks, args.author_name, args.author_email)
+            if args.cloud_review or any(value is not None for value in capability_inputs):
+                require(all(value is not None for value in (args.expected_tests, args.docker,
+                        args.gitleaks, args.author_name, args.author_email)) and
+                        (args.cloud_review != (args.review_qualification is not None)),
+                        'capability_inputs_missing')
+                proposal = capability_proposal(discovery, args.home, *capability_inputs,
+                                               cloud_review=args.cloud_review)
+                if args.operation == 'enroll-approve':
+                    require(args.candidate is not None, 'candidate_required')
+                    def refresh():
+                        refreshed_scope = proposed_scope(args)
+                        refreshed_inventory = document(args.python314_inventory)[0] if args.python314_inventory else None
+                        fresh = enrollment_proposal(args.repository_root, args.url, args.runtime, refreshed_scope,
+                                                    args.local_requirement, refreshed_inventory,
+                                                    args.allow_linux_windows_test_skips, args.scoped_verification)
+                        return fresh, capability_proposal(fresh, args.home, *capability_inputs,
+                                                          cloud_review=args.cloud_review)
+                    receipt = approve_enrollment(args.home, args.candidate, discovery, proposal,
+                                                 refresh, interactive_confirmation)
+                    print(json.dumps({'status': 'approved', 'proposal_id': receipt['proposal_id'],
+                                      'capability_sha256': receipt['capability_sha256']}))
+                    return 0
+                discovery['capability_proposal'] = proposal
+            else:
+                require(args.operation != 'enroll-approve', 'capability_inputs_missing')
+            print(json.dumps(discovery, allow_nan=False))
+            return 0
+        if not args.url:
+            raise ValueError('issue_url_required')
+        run = IssueRun(args.home, args.url, args.runtime)
+        if args.operation in ('external-propose', 'external-approve'):
+            require(args.delivery_commit is not None and args.review_report is not None,
+                    'external_inputs_missing')
+            proposal = external_proposal(run, args.delivery_commit, args.review_report)
+            if args.operation == 'external-approve':
+                fingerprint = external_approve(run, proposal, interactive_confirmation)
+                print(json.dumps({'status': 'approved', 'proposal_sha256': fingerprint}))
+            else:
+                print(json.dumps({'status': 'proposal_only', 'authority': 'none',
+                                  'proposal_sha256': digest(encode(proposal) + b'\n'),
+                                  'proposal': proposal}))
+            return 0
+        if args.operation in ('external-resume', 'external-status', 'external-integrate'):
+            require(isinstance(args.proposal_sha256, str), 'external_proposal_invalid')
+            if args.operation == 'external-resume':
+                result = external_resume(run, args.proposal_sha256)
+            else:
+                external_run(run, args.proposal_sha256)
+                if args.operation == 'external-integrate':
+                    require(args.execute_trusted_integration, 'trusted_integration_authorization_required')
+                    result = trusted_integration(run)
+                else:
+                    result = run.status()
+        elif args.operation == 'review-submit':
+            require(args.review_file is not None, 'cloud_review_missing')
+            result = submit_cloud_review(run, args.review_file)
+        elif args.operation == 'integrate':
+            require(args.execute_trusted_integration, 'trusted_integration_authorization_required')
+            result = trusted_integration(run)
+        else:
+            result = run.status() if args.operation == 'run-status' else progress_issue(run)
+        # An admitted plan is never reported as delivered.
+        print(json.dumps({key: item for key, item in result.items() if key != 'worktree'}, allow_nan=False))
+        return 0 if result['status'] in ('AWAITING_CLOUD_REVIEW', 'SCOPED_VERIFIED', 'READY_FOR_INTEGRATION') else 1
+    except KeyboardInterrupt:
+        print(json.dumps({'status': 'interrupted', 'reason': 'effect_requires_reconciliation'}))
+        return 130
+    except (ValueError, OSError, KeyError, TypeError, Blocked, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, (ValueError, Blocked)) and str(exc).isidentifier() else 'consumer_state_invalid'
+        print(json.dumps({'status': 'BLOCKED', 'reason': reason}))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

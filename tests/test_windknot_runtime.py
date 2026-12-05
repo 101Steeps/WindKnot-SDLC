@@ -1,0 +1,262 @@
+"""Synthetic release lifecycle tests. These do not qualify live OpenCode or Ollama."""
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+import windknot_runtime as wk
+from windknot_store import BACKEND, CONFIG, Blocked, atomic_json, digest, git, read_json
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.root = self.base / 'source'
+        self.home = self.base / 'managed'
+        self.root.mkdir()
+        self.home.mkdir()
+        self.repo('init', '--quiet')
+        self.repo('config', 'user.name', 'Synthetic Maintainer')
+        self.repo('config', 'user.email', 'maintainer@example.test')
+        (self.root / '.gitattributes').write_text('* -text\n', encoding='ascii')
+        for path in (BACKEND, CONFIG):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SCRIPTS.parent / CONFIG, self.root / CONFIG)
+        self.first = self.commit(b'# synthetic one\r\n')
+        self.repo('branch', 'first', self.first)
+        self.second = self.commit(b'# synthetic two\n')
+        self.runtime = wk.Runtime(self.home, self.root)
+        self.policy = {'schema': 1, 'required_checks': ['regression'],
+                       'opencode_sha256': 'a' * 64}
+        atomic_json(self.home / 'policy.json', self.policy)
+        self.observations = []
+        self.check_outcome = 'pass'
+        self.stale = False
+        self.self_review = False
+        self.bad_startup = False
+        self.interactive = lambda: 0
+
+    def repo(self, *args):
+        return git(self.root, *args)
+
+    def commit(self, content):
+        (self.root / BACKEND).write_bytes(content)
+        self.repo('add', '.')
+        self.repo('commit', '--quiet', '-m', 'Synthetic release')
+        return self.repo('rev-parse', 'HEAD').decode('ascii').strip()
+
+    def receipt(self, request):
+        checks = {name: {'outcome': self.check_outcome, 'evidence_sha256': 'b' * 64}
+                  for name in request['required_checks']}
+        checks['independent_review'].update(
+            reviewer='Synthetic author' if self.self_review else 'Synthetic reviewer',
+            implementer='Synthetic author')
+        return {'schema': 1, 'identity': {} if self.stale else request['identity'],
+                'policy_sha256': request['policy_sha256'], 'checks': checks}
+
+    @contextmanager
+    def startup(self, request):
+        identity = request['identity']
+        actual_bytes = Path(request['backend_path']).read_bytes()
+        self.assertEqual(digest(actual_bytes), identity['backend_sha256'])
+        observation = wk.expected_startup(identity, Path(request['source']))
+        if self.bad_startup:
+            observation['tools'] = []
+        self.observations.append((request['mode'], request['channel'], identity['commit'],
+                                  Path(request['workspace'])))
+        yield observation, self.interactive
+
+    @contextmanager
+    def synthetic_integrations(self):
+        with (patch.object(wk, 'load_integration',
+                           side_effect=lambda home, policy, name:
+                           self.startup if name == 'startup' else self.receipt),
+              patch.object(wk, 'compatible_cli', return_value=Path('synthetic-opencode')),
+              patch.object(wk, 'check_ollama'),
+              redirect_stdout(StringIO()) as output):
+            yield output
+
+    def selected(self):
+        approval = self.runtime.store.selected()['selected']
+        return approval['identity']['commit'] if approval else None
+
+    def test_develop_qualify_promote_launch_and_rollback(self):
+        with self.synthetic_integrations() as output:
+            self.runtime.qualify(self.first, promote=True)
+            self.runtime.qualify(self.second, promote=False)
+            self.runtime.status()
+            self.assertIn(self.second + ' qualified | owner promotion pending', output.getvalue())
+            self.assertEqual(self.selected(), self.first)
+            self.runtime.launch('development', self.second)
+            self.runtime.launch('candidate', self.second)
+            self.assertEqual(self.selected(), self.first)
+
+            def promote_with_old_session_running():
+                self.runtime.qualify(self.second, promote=True)
+                self.assertEqual(self.selected(), self.second)
+                self.runtime.status()
+                self.assertIn('Running stable: ' + self.first, output.getvalue())
+                with self.assertRaisesRegex(Blocked, 'channel_session_already_running'):
+                    self.runtime.launch('stable', None)
+                return 0
+
+            self.interactive = promote_with_old_session_running
+            self.runtime.launch('stable', None)
+            self.interactive = lambda: 0
+            self.runtime.launch('stable', None)
+            self.runtime.rollback()
+            self.assertEqual(self.selected(), self.first)
+            self.runtime.launch('stable', None)
+            self.runtime.status()
+            self.assertIn('Running: none', output.getvalue().split('Selected stable:')[-1])
+        launches = [(channel, commit) for mode, channel, commit, _ in self.observations
+                    if mode == 'launch']
+        self.assertEqual(launches, [('development', self.second), ('candidate', self.second),
+                                    ('stable', self.first), ('stable', self.second),
+                                    ('stable', self.first)])
+        launch_paths = [path for mode, _, _, path in self.observations if mode == 'launch']
+        self.assertEqual(len(set(launch_paths)), 4)
+        self.assertEqual(launch_paths[2], launch_paths[4])
+        backend = self.home / 'releases' / 'stable' / self.first / 'source' / BACKEND
+        self.assertEqual(backend.read_bytes(), b'# synthetic one\r\n')
+
+    def test_dirty_candidate_and_missing_integrations_fail_closed(self):
+        with self.assertRaisesRegex(Blocked, 'qualification_adapter_missing'):
+            self.runtime.qualify(self.second, promote=True)
+        (self.root / 'untracked.txt').write_text('synthetic dirty state')
+        with self.synthetic_integrations() as output:
+            with self.assertRaisesRegex(Blocked, 'candidate_worktree_dirty'):
+                self.runtime.qualify(self.second, promote=True)
+            self.runtime.status()
+            self.assertIn(self.second + ' uncommitted', output.getvalue())
+        self.assertIsNone(self.selected())
+        self.assertTrue((self.root / 'untracked.txt').exists())
+
+    def test_stale_failed_self_approved_and_incompatible_candidates_stay_inactive(self):
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            for flag, value, blocker in (
+                ('stale', True, 'evidence_missing_or_stale'),
+                ('check_outcome', 'fail', 'qualification_gate_failed'),
+                ('self_review', True, 'independent_review_required'),
+                ('bad_startup', True, 'effective_session_mismatch'),
+            ):
+                with self.subTest(flag=flag), patch.object(self, flag, value):
+                    with self.assertRaisesRegex(Blocked, blocker):
+                        self.runtime.qualify(self.second, promote=True)
+                    self.assertEqual(self.selected(), self.first)
+            self.repo('reset', '--soft', self.first)
+            with self.assertRaisesRegex(Blocked, 'candidate_no_longer_a_local_tip'):
+                self.runtime.qualify(self.second, promote=True)
+
+    def test_interrupted_pointer_write_keeps_old_runtime_and_allows_retry(self):
+        def interrupt(source, destination):
+            if destination == self.runtime.store.pointer:
+                raise OSError('synthetic failure before atomic replace')
+            return replace(source, destination)
+
+        replace = os.replace
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            with patch('windknot_store.os.replace', side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    self.runtime.qualify(self.second, promote=True)
+            self.assertEqual(self.selected(), self.first)
+            self.runtime.qualify(self.second, promote=True)
+            self.assertEqual(self.selected(), self.second)
+
+    def test_child_process_exit_releases_lock_without_removing_lockfile(self):
+        command = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                   "from windknot_store import lock; "
+                   "with_lock = lock(Path(sys.argv[2]), 'busy'); with_lock.__enter__(); "
+                   "print('locked', flush=True); sys.stdin.readline()")
+        path = self.home / 'state.lock'
+        with subprocess.Popen([sys.executable, '-B', '-c', command, str(SCRIPTS), str(path)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), b'locked')
+                with self.assertRaisesRegex(Blocked, 'state_busy'):
+                    with self.runtime.state_lock():
+                        self.fail('The child owns this lock')
+            finally:
+                child.kill()
+                child.wait(timeout=10)
+        with self.runtime.state_lock():
+            self.assertTrue(path.exists())
+
+    def test_modified_runtime_and_changed_owner_policy_block_launch(self):
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            self.runtime.qualify(self.second, promote=True)
+            backend = self.home / 'releases' / 'stable' / self.second / 'source' / BACKEND
+            backend.write_text('# synthetic unexpected mutation')
+            with self.assertRaisesRegex(Blocked, 'snapshot_bytes_changed'):
+                self.runtime.launch('stable', None)
+            self.runtime.rollback()
+            self.assertEqual(self.selected(), self.first)
+            atomic_json(self.home / 'policy.json', {**self.policy, 'required_checks': ['different']})
+            with self.assertRaisesRegex(Blocked, 'approved_release_policy_changed'):
+                self.runtime.launch('stable', None)
+
+    def test_adapter_must_be_separately_installed_and_hash_pinned(self):
+        adapter = self.home / 'integrations' / 'startup.py'
+        adapter.parent.mkdir()
+        adapter.write_text('def open_session(request):\n    raise AssertionError\n', encoding='ascii')
+        with self.assertRaisesRegex(Blocked, 'startup_adapter_missing_or_unapproved'):
+            wk.load_integration(self.home, self.policy, 'startup')
+        approved = {**self.policy, 'startup_sha256': digest(adapter.read_bytes())}
+        self.assertTrue(callable(wk.load_integration(self.home, approved, 'startup')))
+        adapter.write_text('raise AssertionError("unexpected execution")', encoding='ascii')
+        with self.assertRaisesRegex(Blocked, 'startup_adapter_missing_or_unapproved'):
+            wk.load_integration(self.home, approved, 'startup')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows installer')
+    def test_install_and_run_from_unrelated_powershell_directory(self):
+        launcher = shutil.which('py.exe')
+        if not launcher or subprocess.run([launcher, '-3.14', '--version'], capture_output=True,
+                                          timeout=10).returncode:
+            self.skipTest('Python 3.14 is not registered with the Windows launcher')
+        environment = {**os.environ, 'WK_TEST_INSTALLER': str(SCRIPTS / 'Install-WindKnot.ps1'),
+                       'WK_TEST_REPO': str(self.root),
+                       'WK_TEST_INSTALL': str(self.base / 'installer smoke'),
+                       'WK_TEST_CWD': str(self.base)}
+        script = """
+            $ErrorActionPreference = 'Stop'
+            & $env:WK_TEST_INSTALLER -Source $env:WK_TEST_REPO -InstallRoot $env:WK_TEST_INSTALL -NoUserPath
+            Set-Location -LiteralPath $env:WK_TEST_CWD
+            windknot status
+            if ($LASTEXITCODE -ne 0) { exit 2 }
+            windknot doctor
+            if ($LASTEXITCODE -ne 1) { exit 3 }
+            exit 0
+        """
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive',
+                                 '-ExecutionPolicy', 'RemoteSigned', '-Command', script],
+                                env=environment, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn((self.second + ' committed | verification pending').encode('ascii'),
+                      result.stdout)
+        self.assertIn(b'no_promoted_runtime_use_test_and_update', result.stderr)
+
+        default_install = self.base / 'default source smoke'
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive',
+                                 '-ExecutionPolicy', 'RemoteSigned', '-File',
+                                 environment['WK_TEST_INSTALLER'], '-InstallRoot', str(default_install),
+                                 '-NoUserPath'],
+                                cwd=self.base, env=environment, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(Path(read_json(default_install / 'install.json')['source']), SCRIPTS.parent)
+
+
+if __name__ == '__main__':
+    unittest.main()

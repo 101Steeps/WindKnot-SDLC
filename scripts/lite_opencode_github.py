@@ -14,6 +14,7 @@ REGISTRY = lite.ROOT / '.local/lite-input/opencode-github.json'
 ISSUE_URL = re.compile(
     r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100})'
     r'/issues/([1-9][0-9]{0,9})/?', re.ASCII)
+LOCAL_ISSUE = re.compile(r'local:sha256:([a-f0-9]{64})', re.ASCII)
 PROPOSAL_ID = re.compile(r'local-[a-f0-9]{32}')
 MAX_RESPONSE = 256 * 1024
 
@@ -24,13 +25,24 @@ class NoRedirects(HTTPRedirectHandler):
 
 
 def issue_identity(url):
+    local = LOCAL_ISSUE.fullmatch(url)
+    if local:
+        return 'local:' + local[1], 1
     match = ISSUE_URL.fullmatch(url)
     require(match and match[1].partition('/')[2] not in {'.', '..'}, 'invalid_github_issue_url')
     return match[1].lower(), int(match[2])
 
 
-def fetch_issue(url):
+def canonical_issue_url(identity, number):
+    if re.fullmatch(r'local:[a-f0-9]{64}', identity):
+        require(number == 1, 'invalid_local_requirement_identity')
+        return 'local:sha256:' + identity.removeprefix('local:')
+    return f'https://github.com/{identity}/issues/{number}'
+
+
+def read_issue(url):
     identity, number = issue_identity(url)
+    require(not identity.startswith('local:'), 'local_requirement_not_bound')
     endpoint = f'https://api.github.com/repos/{identity}/issues/{number}'
     request = Request(endpoint, method='GET', headers={
         'Accept': 'application/vnd.github+json',
@@ -63,11 +75,16 @@ def fetch_issue(url):
             'github_issue_identity_mismatch')
     require(issue_identity(issue['html_url']) == (identity, number), 'github_issue_identity_mismatch')
     require('pull_request' not in issue, 'github_url_is_not_an_issue')
-    require(issue.get('state') == 'open', 'github_issue_not_open')
-    require(isinstance(issue.get('title'), str)
+    require(issue.get('state') in ('open', 'closed') and isinstance(issue.get('title'), str)
             and (issue.get('body') is None or isinstance(issue['body'], str)),
             'invalid_github_issue_response')
-    return {'title': issue['title'], 'body': issue.get('body') or ''}
+    return {key: issue.get(key) for key in ('state', 'title', 'body')}
+
+
+def fetch_issue(url):
+    issue = read_issue(url)
+    require(issue['state'] == 'open', 'github_issue_not_open')
+    return {'title': issue['title'], 'body': issue['body'] or ''}
 
 
 def registration(identity):
@@ -93,7 +110,7 @@ def resolve(url):
     """Run under the existing progress lock; never rebind an existing mission."""
     identity, number = issue_identity(url)
     entry = registration(identity)
-    canonical = f'https://github.com/{identity}/issues/{number}'
+    canonical = canonical_issue_url(identity, number)
     repository = entry['repository']
     digest = lite.sha(encode(fetch_issue(canonical)))
     issue = {'url': canonical, 'number': number}

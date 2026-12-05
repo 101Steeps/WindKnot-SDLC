@@ -19,7 +19,13 @@ ROOTS = lite.ROOT / '.local/lite-input/opencode-consumers.json'
 DRIVER = lite.ROOT / 'fixtures/lite-qualification/check_consumer.py'
 IMAGE = 'sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34'
 GIT_IMAGE = 'sha256:acb7243cabea678dc927ec9020c633d3d82b37b86b1bbcd49dd3f95f6b77ba89'
+PY314_REPOSITORY_IMAGE = 'sha256:f0280f6299789bf8b54c1917011c2fc408531897e58d1fddca3bcd08eb1e1699'
 PHASES = ('implementation', 'tests', 'repair')
+DOCKER = 'docker'
+DOCKER_HOST = None
+DOCKER_CONFIG = None
+DOCKER_RECEIPTS = None
+RUNTIME_BASELINE = None
 
 
 def safe(path):
@@ -77,6 +83,7 @@ class ConsumerTask:
             self.root = Path(record['root'])
             self.directory = safe(WORK / proposal)
             self.spec = {**spec, 'inputs': record['inputs']}
+            self.runtime_dependencies = record.get('runtime_dependencies', {})
             self.image = record['image']
             self.git_selector = spec['selector'] == local.GIT_SELECTOR
             driver = lite.ROOT / 'scripts' / (
@@ -140,8 +147,10 @@ class ConsumerTask:
             task['allowed_imports'] = ['unittest', self.spec['module']]
         else:
             scope['symbols'] = [self.spec['symbol']]
-        if self.git_selector:
-            # The full file remains in the verified input inventory and snapshot.
+            if getattr(self, 'symbol_replacement', False):
+                task['symbol_replacement'] = True
+        if self.git_selector or (not test_stage and self.spec['import_root'] not in ('', '.')):
+            # All inputs remain verified; prompts contain only approved edits and imports.
             task['prompt_context'] = 'approved_edits'
         result = {'schema_version': 2, 'mission_id': self.proposal, 'change_id': self.task,
                    'consumer_root': str(self.root), 'local_inference': True, 'inputs': inputs,
@@ -196,25 +205,44 @@ class ConsumerTask:
         read_inputs(self.policy('implementation', None))
         preview = {'id': self.proposal, 'repository': self.repository, 'requirement': self.spec['requirement'],
                 'production_scope': self.spec['source'] + ':' + self.spec['symbol'], 'test_scope': self.spec['test'],
-                'checks': ['generated regression fails on baseline for the expected assertion',
-                           'generated regression and trusted compatibility checks pass in offline Docker']}
+                'checks': local.verification_checks(local.GIT_SELECTOR if self.git_selector else None)}
         if self.local_policy:
             preview.update(preview_only=True, selector=self.spec['selector'],
                            attempts_per_task=self.spec['attempts_per_task'])
-        if self.git_selector:
-            preview['checks'].extend(['trusted exact-byte matrix: true, false, input',
-                                      'controlled Windows verification and full hosted CI remain separate'])
         return preview
 
     def start(self, phase, parent):
         policy = self.policy(phase, parent)
         run = self.run_id(phase)
         path = safe(self.directory / (run + '.json'))
+        if phase == 'tests' and getattr(self, 'deterministic_tests', False):
+            require(not self.git_selector, 'unsupported_standalone_import')
+            local.validate_import_root(self.spec['import_root'])
+            content = literal_regression(self.selector).decode('utf-8')
+            artifact = encode({'task_id': run, 'status': 'proposal', 'edits': [
+                {'path': self.spec['test'], 'operation': 'create', 'content': content}]})
+            digest = lite.sha(artifact)
+            directory = safe(lite.STORE / '_registered')
+            directory.mkdir(parents=True, exist_ok=True)
+            target = safe(directory / (digest + '.json'))
+            if target.exists():
+                require(target.read_bytes() == artifact, 'registered_artifact_changed')
+            else:
+                save_new(target, artifact)
+            policy['tasks'][0].update(route='registered_proposal', registration={
+                'origin': 'deterministic', 'proposal_sha256': digest,
+                'approval_ref': self.proposal, 'generator': 'literal-unittest-v1',
+                'generator_sha256': lite.sha(Path(__file__).read_bytes()),
+                'selector_sha256': lite.sha(encode(self.selector))})
         raw = encode(policy)
         if not path.exists():
             save_new(path, raw)
         require(path.read_bytes() == raw, 'contract_changed')
-        lite.run(path, run)
+        expected = getattr(self, 'engineer_digest', None)
+        client = getattr(self, 'client', None)
+        if client is None and expected is not None:
+            client = lite.Ollama(expected_digest=expected)
+        lite.run(path, run, client)
 
     def evaluate(self, phase, receipt, red=False, *, record=True):
         name = 'red' if red else ('check' if phase == 'tests' else phase)
@@ -229,6 +257,15 @@ class ConsumerTask:
         vet_regression(files[self.spec['test']], self.selector)
         if red:
             files.update({path: data for path, data in base.items() if data is not None})
+        if self.local_policy:
+            from lite_profiles import scoped_path
+            for path, expected in self.runtime_dependencies.items():
+                require(path not in files, 'runtime_dependency_scope_conflict')
+                with scoped_path(self.root, path).open('rb') as stream:
+                    dependency = stream.read(4 * 1024 * 1024 + 1)
+                require(len(dependency) <= 4 * 1024 * 1024 and lite.sha(dependency) == expected,
+                        'runtime_dependency_changed')
+                files[path] = dependency
         files['_check_consumer.py'] = self.driver
         if self.git_selector:
             files[local.GIT_DEPENDENCY] = self.git_dependency
@@ -241,6 +278,8 @@ class ConsumerTask:
                    'candidate_inventory': receipt['candidate_inventory'],
                    'snapshot_inventory': {path: lite.sha(data) for path, data in files.items()},
                    'driver_sha256': lite.sha(self.driver), 'image': self.image}
+        if self.local_policy and self.runtime_dependencies:
+            binding['execution_inputs'] = self.runtime_dependencies
         if not proof_path.exists():
             require(record, 'offline_evidence_missing')
             with TemporaryDirectory(dir=self.directory) as temporary:
@@ -314,6 +353,26 @@ def save_log(directory, name, stream, data):
         save_new(path, data)
 
 
+def literal_regression(selector):
+    """Render only the approved ordinary Python unittest, then use the existing vetter."""
+    require(selector['module'].isidentifier() and selector['symbol'].isidentifier(),
+            'invalid_literal_selector')
+    cases = [selector['regression'], *selector['compatibility']]
+    lite.strict_json(json.dumps(cases, allow_nan=False))
+    args = ', '.join(repr(value) for value in selector['regression']['args'])
+    expected = repr(selector['regression']['expected'])
+    message = selector['regression'].get('message')
+    suffix = ', ' + repr(message) if message is not None else ''
+    text = (f"import unittest\nfrom {selector['module']} import {selector['symbol']}\n\n"
+            f"class ApprovedRegression(unittest.TestCase):\n"
+            f"    def test_approved_behavior(self):\n"
+            f"        self.assertEqual({selector['symbol']}({args}), {expected}{suffix})\n")
+    data = text.encode('utf-8')
+    require(len(data) <= 24000, 'regression_too_large')
+    vet_regression(data, selector)
+    return data
+
+
 def vet_regression(data, selector):
     """Admit only the focused literal unittest shape, with no extra code."""
     tree = ast.parse(data, feature_version=(3, 11))
@@ -337,10 +396,22 @@ def vet_regression(data, selector):
             and ast.dump(test.body[0]) == ast.dump(expected.body[0]), 'regression_not_admitted')
 
 
-def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False):
+def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False, repository_image=False):
     def docker(*args, check=True):
-        return subprocess.run(['docker', *args], capture_output=True, check=check, timeout=60)
+        options = [DOCKER]
+        if DOCKER_HOST is not None:
+            options.extend(['--host', DOCKER_HOST])
+        if DOCKER_CONFIG is not None:
+            options.extend(['--config', str(DOCKER_CONFIG)])
+        return subprocess.run([*options, *args], capture_output=True, check=check, timeout=60)
 
+    require(image in {IMAGE, GIT_IMAGE} or
+            (image == PY314_REPOSITORY_IMAGE and repository_image and isolated
+             and mode in ('repository', 'standalone-red', 'standalone-green', 'inventory')),
+            'unapproved_offline_image')
+    approved_image = json.loads(docker('image', 'inspect', image).stdout)[0]
+    require(approved_image['Id'] == image and approved_image['Os'] == 'linux'
+            and approved_image['Architecture'] == 'amd64', 'offline_image_mismatch')
     interpreter = 'python3' if image == GIT_IMAGE else 'python'
     flags = ('-I', '-B') if isolated else ('-B',)
     container = docker('create', '--pull', 'never', '--network', 'none', '--cap-drop', 'ALL',
@@ -349,11 +420,23 @@ def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False):
                        '--user', '65534:65534', '--workdir', '/work', image, 'timeout', '-k', '5s', '30s',
                        interpreter, *flags, '/work/_check_consumer.py', mode, *selector_args).stdout.decode('ascii').strip()
     require(re.fullmatch(r'[a-f0-9]{64}', container), 'offline_container_creation_failed')
+    receipt_path = None
+    if DOCKER_RECEIPTS is not None:
+        receipt_path = safe(DOCKER_RECEIPTS / ('container-' + container + '.json'))
     try:
-        isolation = docker('inspect', '--format',
-                           '{{.Image}} {{.HostConfig.NetworkMode}} {{len .Mounts}} {{.Config.User}}',
-                           container).stdout.decode('ascii').strip()
-        require(isolation == f'{image} none 0 65534:65534', 'offline_isolation_verification_failed')
+        if receipt_path is not None:
+            from windknot_store import atomic_json
+            atomic_json(receipt_path, {'container': container, 'image': image, 'state': 'created'})
+        isolation = json.loads(docker('inspect', container).stdout)[0]
+        host = isolation['HostConfig']
+        require(isolation['Id'] == container and isolation['Image'] == image
+                and not isolation['Mounts'] and isolation['Config']['User'] == '65534:65534'
+                and sorted(isolation['Config']['Env']) == sorted(approved_image['Config']['Env'])
+                and host['NetworkMode'] == 'none' and host['Privileged'] is False
+                and host['CapDrop'] == ['ALL'] and host['PidsLimit'] == 128
+                and host['Memory'] == 512 * 1024 * 1024
+                and 'no-new-privileges' in host['SecurityOpt'],
+                'offline_isolation_verification_failed')
         docker('cp', str(snapshot_path) + '/.', container + ':/work/')
         docker('start', container)
         outcome = int(docker('wait', container).stdout)
@@ -361,4 +444,8 @@ def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False):
         return outcome, logs.stdout, logs.stderr
     finally:
         # This is the disposable container just created above, never an owner container.
-        docker('rm', '-f', container, check=False)
+        cleanup = docker('rm', '-f', container, check=False)
+        if receipt_path is not None:
+            atomic_json(receipt_path, {'container': container, 'image': image,
+                                      'state': 'removed' if cleanup.returncode == 0 else 'cleanup_failed'})
+        require(cleanup.returncode == 0, 'offline_cleanup_failed')
