@@ -860,6 +860,100 @@ class DeliveryIntegrationTests(unittest.TestCase):
             run.status()
 
 
+class CompletionRecordTests(unittest.TestCase):
+    @unittest.skipUnless(sys.version_info[:2] == (3, 14), 'trusted integration requires Python 3.14')
+    def test_completion_record_matrix(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        cases = ('valid_success', 'valid_failure', 'pass_as_failed', 'failed_zero', 'failed_boolean',
+                 'failed_missing_exit', 'failed_extra_field', 'failed_success_evidence', 'unknown_status',
+                 'started_hash_changed', 'state_binding_changed', 'legacy_failure', 'output_changed',
+                 'missing_output', 'unknown_file', 'malformed_finished', 'missing_finished',
+                 'success_nonzero', 'success_missing_binding', 'success_evidence_changed')
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                directory = home / 'state/issues/fixture'
+                directory.mkdir(parents=True)
+                state = {'status': 'SCOPED_VERIFIED', 'worktree': str(home / 'work'),
+                         'candidate_sha256': 'a' * 64, 'commit': 'b' * 40, 'expected_tree': 'c' * 40}
+                atomic_json(directory / 'state.json', state)
+                run = SimpleNamespace(home=home, directory=directory, runtime='runtime',
+                                      status=lambda: deepcopy(state), require_active=lambda _: None)
+                attempt = directory / 'integration-attempts' / ('d' * 32)
+                attempt.mkdir(parents=True)
+                started = {'schema': 1, 'attempt': attempt.name, 'candidate_sha256': state['candidate_sha256'],
+                           'commit': state['commit'], 'capability_sha256': 'e' * 64,
+                           'tree': state['expected_tree'], 'state_sha256': digest((directory / 'state.json').read_bytes()),
+                           'time': 'synthetic'}
+                if case == 'state_binding_changed':
+                    started['state_sha256'] = '0' * 64
+                if case == 'legacy_failure':
+                    del started['state_sha256']
+                atomic_json(attempt / 'started.json', started)
+                stdout, stderr = b'stdout', b'stderr'
+                (attempt / 'integration.stdout').write_bytes(stdout)
+                (attempt / 'integration.stderr').write_bytes(stderr)
+                profile = {'kind': 'python314-unittest-scoped', 'test_ids': ['test.synthetic'], 'allowed_skips': {}}
+                evidence = {'status': 'pass', 'commit': state['commit'], 'tree': state['expected_tree'],
+                            'capability_sha256': 'e' * 64,
+                            'configuration_sha256': digest(consumer.encode(profile)),
+                            'driver_sha256': digest(delivery.TRUSTED_INTEGRATION_DRIVER.encode()),
+                            'python': sys.version, 'tests': 1, 'allowed_skips': {},
+                            'authority': 'trusted local operator; host Docker daemon accessible',
+                            'stdout_sha256': digest(stdout), 'stderr_sha256': digest(stderr)}
+                success = case in ('valid_success', 'pass_as_failed', 'success_nonzero',
+                                   'success_missing_binding', 'success_evidence_changed')
+                finished = {'status': 'pass' if success else 'failed', 'exit_code': 0 if success else 1,
+                            'started_sha256': digest((attempt / 'started.json').read_bytes()),
+                            'stdout_sha256': digest(stdout), 'stderr_sha256': digest(stderr)}
+                if success or case == 'failed_success_evidence':
+                    atomic_json(attempt / 'integration.json', evidence)
+                if success:
+                    finished['integration_sha256'] = digest((attempt / 'integration.json').read_bytes())
+                if case == 'pass_as_failed': finished['status'] = 'failed'
+                if case == 'failed_zero': finished['exit_code'] = 0
+                if case == 'failed_boolean': finished['exit_code'] = True
+                if case == 'failed_missing_exit': del finished['exit_code']
+                if case == 'failed_extra_field': finished['extra'] = True
+                if case == 'unknown_status': finished['status'] = 'unknown'
+                if case == 'started_hash_changed': finished['started_sha256'] = '0' * 64
+                if case == 'output_changed': (attempt / 'integration.stdout').write_bytes(b'tampered')
+                if case == 'missing_output': (attempt / 'integration.stdout').unlink()
+                if case == 'unknown_file': (attempt / 'unexpected').write_bytes(b'x')
+                if case == 'success_nonzero': finished['exit_code'] = 1
+                if case == 'success_missing_binding': del finished['integration_sha256']
+                if case == 'success_evidence_changed': (attempt / 'integration.json').write_bytes(b'{}\n')
+                if case == 'malformed_finished':
+                    (attempt / 'finished.json').write_bytes(b'{')
+                elif case != 'missing_finished':
+                    atomic_json(attempt / 'finished.json', finished)
+                with patch.object(delivery, 'capability', return_value=({}, 'e' * 64)), \
+                        patch.object(delivery, 'check_profile', return_value=profile), \
+                        patch.object(delivery, 'delivery_report'), \
+                        patch.object(subprocess, 'run', side_effect=RuntimeError('checkout reached')) as execute:
+                    if case == 'valid_success':
+                        self.assertEqual(delivery.trusted_integration(run)['status'], 'READY_FOR_INTEGRATION')
+                        execute.assert_not_called()
+                        self.assertEqual(list(attempt.parent.iterdir()), [attempt])
+                    elif case == 'valid_failure':
+                        with self.assertRaisesRegex(RuntimeError, 'checkout reached'):
+                            delivery.trusted_integration(run)
+                        self.assertEqual(len(list(attempt.parent.iterdir())), 2)
+                        self.assertEqual(execute.call_count, 1)
+                    else:
+                        reason = ('integration_interrupted_requires_resolution' if case in
+                                  ('success_evidence_changed', 'missing_finished')
+                                  else 'integration_completion_invalid')
+                        with patch.object(delivery, 'TemporaryDirectory', side_effect=AssertionError('new attempt')):
+                            with self.assertRaisesRegex(ValueError, '^' + reason + '$'):
+                                delivery.trusted_integration(run)
+                        execute.assert_not_called()
+                        self.assertEqual(list(attempt.parent.iterdir()), [attempt])
+
+
 class SandboxBoundaryTests(unittest.TestCase):
     def run_runner(self, cleanup=0, network='none'):
         container = 'a' * 64

@@ -1567,11 +1567,40 @@ def trusted_integration(run):
                         'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
                         'outputs': outputs, 'resolution': 'owner_authorized_retry'}, 'integration_attempt_changed')
             else:
-                finished, _ = document(previous / 'finished.json')
-                require(finished.get('status') in ('pass', 'failed')
-                        and digest((previous / 'integration.stdout').read_bytes()) == finished.get('stdout_sha256')
-                        and digest((previous / 'integration.stderr').read_bytes()) == finished.get('stderr_sha256'),
-                        'integration_attempt_changed')
+                try:
+                    finished, _ = document(previous / 'finished.json')
+                    require(isinstance(finished, dict)
+                            and set(started) == {'schema', 'attempt', 'candidate_sha256', 'commit',
+                                'capability_sha256', 'tree', 'state_sha256', 'time'}
+                            and type(started['schema']) is int and started['schema'] == 1
+                            and isinstance(started['time'], str) and bool(started['time'])
+                            and started['tree'] == state['expected_tree']
+                            and started['state_sha256'] == state_fingerprint(run)
+                            and type(finished.get('exit_code')) is int
+                            and finished.get('started_sha256') == started_hash,
+                            'integration_completion_invalid')
+                    stdout, stderr = previous / 'integration.stdout', previous / 'integration.stderr'
+                    require(not link(stdout) and not link(stderr)
+                            and digest(stdout.read_bytes()) == finished.get('stdout_sha256')
+                            and digest(stderr.read_bytes()) == finished.get('stderr_sha256'),
+                            'integration_completion_invalid')
+                    if finished.get('status') == 'failed':
+                        require(set(finished) == {'status', 'exit_code', 'started_sha256',
+                                    'stdout_sha256', 'stderr_sha256'}
+                                and finished['exit_code'] != 0
+                                and {p.name for p in previous.iterdir()} == {
+                                    'started.json', 'finished.json', 'integration.stdout', 'integration.stderr'},
+                                'integration_completion_invalid')
+                    else:
+                        require(finished.get('status') == 'pass' and finished['exit_code'] == 0
+                                and set(finished) == {'status', 'exit_code', 'started_sha256',
+                                    'integration_sha256', 'stdout_sha256', 'stderr_sha256'}
+                                and {p.name for p in previous.iterdir()} == {
+                                    'started.json', 'finished.json', 'integration.stdout', 'integration.stderr',
+                                    'integration.json'},
+                                'integration_completion_invalid')
+                except (ValueError, OSError, KeyError, TypeError):
+                    raise ValueError('integration_completion_invalid') from None
                 if finished['status'] == 'pass':
                     completed.append((previous, started, finished))
         if completed:
@@ -1645,6 +1674,7 @@ def trusted_integration(run):
             errors = (attempt / 'integration.stderr').read_bytes()
             if result.returncode != 0:
                 atomic_json(attempt / 'finished.json', {'status': 'failed', 'exit_code': result.returncode,
+                            'started_sha256': document(attempt / 'started.json')[1],
                             'stdout_sha256': digest(output), 'stderr_sha256': digest(errors)})
             require(result.returncode == 0, 'trusted_integration_failed')
             require(git(checkout, 'rev-parse', 'HEAD').decode().strip() == state['commit']
