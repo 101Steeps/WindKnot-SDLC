@@ -39,12 +39,17 @@ def ollama_event(receipt, call):
     model_raw = call.get('model')
     model = model_raw if isinstance(model_raw, str) and model_raw.strip() else None
 
+    digest = identity.get('digest')
+    model_digest = None
+    if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest):
+        model_digest = digest
+
     return {'schema_version': 1, 'usage_id': opaque('ollama', run_id, attempt_id),
             'mission_id': receipt.get('mission_id', run_id), 'change_id': receipt.get('change_id', run_id),
             'task_id': call.get('task_id'), 'attempt_id': attempt_id, 'location': 'local', 'role': role,
             'stage': stage if stage in STAGES else 'implementation',
             'model': model, 'provider': 'ollama', 'thinking_mode': False,
-            'model_digest': identity.get('digest') if re.fullmatch(r'[a-f0-9]{64}', str(identity.get('digest'))) else None,
+            'model_digest': model_digest,
             'started_at_utc': call.get('started_at_utc'), 'ended_at_utc': call.get('ended_at_utc'),
             'elapsed_ms': call.get('elapsed_ms'), 'tokens': counts, 'timing_ms': timing,
             'tokens_per_second': counts['output'] * 1000 / timing['generation']
