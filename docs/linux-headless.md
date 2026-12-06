@@ -487,16 +487,55 @@ approved execution-only dependency; alternatively include a
 `runtime_dependencies` list in the scope file. These dependencies are not
 available for model edits or included in model prompts.
 
-Run the same command with `enroll-approve` in place of `enroll-propose` from
-the trusted operator's terminal to approve. It displays the complete issue,
-scope, cases, capability and hashes. Enter the exact requested approval phrase
-only after inspection; an absent terminal or any other response denies. The
-command rechecks the snapshot, issue, scope, baseline, tools and model before
-writing the registry files, owner receipt and capability and updating the policy
-pin. It refuses to replace a nonempty consumer capability or an existing
-enrolment directory. A failure during installation can leave an inert partial
-enrolment; preserve its files and inspect the policy and receipt before recovery.
-Do not manually repin a partial proposal.
+An owner may establish a narrow standing policy once, using a reviewed JSON
+file and an explicit terminal approval:
+
+```json
+{
+  "schema": 1,
+  "repositories": ["owner/repo"],
+  "engineering_scope": [{"source": "module.py", "symbol": "function"}],
+  "model_roles": {"planner": "none", "engineer": "<64-char model digest>", "reviewer": "<64-char model digest>"},
+  "execution_privileges": ["approved_verification", "local_commit"],
+  "review_disclosure": "local_only",
+  "resource_limits": {
+    "max_expected_tests": 100,
+    "max_inference_calls": 12,
+    "max_generated_tokens": 24000,
+    "max_elapsed_seconds": 780,
+    "max_prompt_bytes": 14000
+  }
+}
+```
+
+Approve it with `windknot standing-policy-approve --candidate FULL_ENGINE_COMMIT
+--standing-policy /absolute/path/policy.json`. The command displays and hashes
+the policy, requires the existing exact interactive owner confirmation, and
+pins the policy and its approval receipt. Subsequent `enroll-approve` commands
+still rediscover and display their proposal, but skip the enrollment prompt only
+when Python confirms the repository, exact source and symbol, engineer and
+reviewer identities, local review disclosure, execution privileges and resource
+limits fit the pinned policy. The mission receipt records the policy hash,
+standing-policy approval receipt hash and mission-specific capability hash; it
+does not claim an interactive mission approval. Policy evidence is copied into
+the mission's hash-verified enrollment record.
+
+An exception to any bound uses the existing interactive enrollment approval.
+Changing or replacing the standing policy requires its own explicit terminal
+approval. The standing policy cannot grant planner authority, integration,
+publication, shell or cloud invocation. Independent review, complete
+verification, final owner acceptance and publication controls remain separate.
+
+Without a matching standing policy, run `enroll-approve` from the trusted
+operator's terminal as before. It displays the complete issue, scope, cases,
+capability and hashes. Enter the exact requested approval phrase only after
+inspection; an absent terminal or any other response denies. The command
+rechecks the snapshot, issue, scope, baseline, tools and model before writing
+the registry files, owner receipt and capability and updating the policy pin.
+It refuses to replace a nonempty consumer capability or an existing enrolment
+directory. A failure during installation can leave an inert partial enrolment;
+preserve its files and inspect the policy and receipt before recovery. Do not
+manually repin a partial proposal.
 
 Approval trusts the local operating-system operator and terminal. It is not a
 tamper-resistant boundary against arbitrary processes running under the same OS
