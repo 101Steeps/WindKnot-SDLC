@@ -520,11 +520,26 @@ standing-policy approval receipt hash and mission-specific capability hash; it
 does not claim an interactive mission approval. Policy evidence is copied into
 the mission's hash-verified enrollment record.
 
+New policies may opt into `verification_profiles` and `review_profiles`, with
+the corresponding `trusted_host_docker_integration` and
+`independent_cloud_review` entries in `execution_privileges`. A verification
+entry is the complete approved verification object, including its inventory,
+driver and image hashes, and must match the mission byte-for-byte after JSON
+canonicalization. The supported Linux profiles bind the exact named
+`LINUX_WINDOWS_SKIPS`; scoped verification also binds the existing trusted
+host/Docker marker, symbol replacement control and stop-on-reject behavior.
+Additional skips, changed inventories, drivers or profile fields do not match.
+The only cloud review entry is the existing fresh Codex handoff with disclosure
+of the approved issue, scope, candidate and verification. Cloud engineering,
+planner authority, arbitrary shell, publication and integration beyond the
+existing trusted host/Docker verifier remain unavailable. Policies without
+these optional allowlists retain their previous behavior and grant none of
+these additional permissions.
+
 An exception to any bound uses the existing interactive enrollment approval.
 Changing or replacing the standing policy requires its own explicit terminal
-approval. The standing policy cannot grant planner authority, integration,
-publication, shell or cloud invocation. Independent review, complete
-verification, final owner acceptance and publication controls remain separate.
+approval. Independent review, complete verification, final owner acceptance
+and publication controls remain separate.
 
 Without a matching standing policy, run `enroll-approve` from the trusted
 operator's terminal as before. It displays the complete issue, scope, cases,

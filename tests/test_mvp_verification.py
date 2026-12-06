@@ -34,6 +34,16 @@ class StandingMissionAuthorityTests(unittest.TestCase):
             'resource_limits': {'max_expected_tests': 20, 'max_inference_calls': 12,
                 'max_generated_tokens': 24000, 'max_elapsed_seconds': 780, 'max_prompt_bytes': 14000}}
 
+    @staticmethod
+    def legacy_verification(expected_tests=12):
+        return {'kind': 'python311-unittest', 'image': delivery.consumer.IMAGE,
+                'driver_sha256': digest(delivery.REPOSITORY_DRIVER), 'expected_tests': expected_tests}
+
+    @staticmethod
+    def local_review():
+        return {'digest': REVIEWER, 'fresh_context': True,
+                'qualification': '/qualified/reviewer.json', 'qualification_sha256': 'c' * 64}
+
     @unittest.skipIf(os.name == 'nt', 'owner terminal enrollment is Linux-only')
     def test_standing_policy_requires_explicit_owner_confirmation_and_is_pinned(self):
         atomic_json(self.home / 'consumer.json', {})
@@ -57,8 +67,8 @@ class StandingMissionAuthorityTests(unittest.TestCase):
         discovery = {'repository': 'example/fixture', 'proposed_scope': {'spec': {
             'source': 'example.py', 'symbol': 'select'}}}
         proposal = {'capability': {'engineer_digest': ENGINEER,
-            'review': {'kind': 'local', 'digest': REVIEWER}, 'allow_local_commit': True,
-            'verification': {'kind': 'python311-unittest', 'expected_tests': 12}}}
+            'review': self.local_review(), 'allow_local_commit': True,
+            'verification': self.legacy_verification()}}
         self.assertTrue(delivery.standing_mission_fits(self.policy, discovery, proposal))
         mutations = [
             ('repository', lambda d, p: d.update(repository='other/repo')),
@@ -77,6 +87,87 @@ class StandingMissionAuthorityTests(unittest.TestCase):
                 mutate(candidate_discovery, candidate_proposal)
                 self.assertFalse(delivery.standing_mission_fits(
                     self.policy, candidate_discovery, candidate_proposal))
+
+    def test_approved_linux_self_development_profile_enrolls_without_prompt(self):
+        regression = 'test_issue6_discovery.ApprovedRegression.test_approved_behavior'
+        test_root = Path(__file__).resolve().parent
+        suite = unittest.defaultTestLoader.discover(str(test_root))
+        def flatten(node):
+            for item in node:
+                if isinstance(item, unittest.TestSuite):
+                    yield from flatten(item)
+                else:
+                    yield item
+        test_ids = sorted([*(test.id() for test in flatten(suite)), regression])
+        self.assertTrue(set(delivery.LINUX_WINDOWS_SKIPS) <= set(test_ids))
+        verification = {
+            'kind': 'python314-unittest-scoped',
+            'image': delivery.consumer.PY314_REPOSITORY_IMAGE,
+            'driver_sha256': digest(delivery.PY314_REPOSITORY_DRIVER),
+            'expected_tests': len(test_ids), 'import_root': 'scripts',
+            'module': 'lite_opencode_discovery', 'source': 'scripts/lite_opencode_discovery.py',
+            'inventory_driver_sha256': digest(delivery.PY314_INVENTORY_DRIVER),
+            'test_ids': test_ids, 'regression_test_id': regression,
+            'allowed_skips': dict(delivery.LINUX_WINDOWS_SKIPS),
+            'integration_authority': 'trusted-local-operator-host-docker',
+            'symbol_replacement': True, 'review_on_reject': 'stop'}
+        review = {'kind': 'cloud', 'provider': 'codex', 'fresh_context': True,
+                  'disclosure': 'approved_issue_scope_candidate_and_verification'}
+        privileges = ['approved_verification', 'independent_cloud_review', 'local_commit',
+                      'trusted_host_docker_integration']
+        policy_value = {**self.policy,
+            'repositories': ['101steeps/windknot-sdlc'],
+            'engineering_scope': [{'source': 'scripts/lite_opencode_discovery.py',
+                                   'symbol': 'issue_content'}],
+            'execution_privileges': privileges,
+            'review_disclosure': review['disclosure'],
+            'verification_profiles': [verification], 'review_profiles': [review]}
+        policy_value['resource_limits'] = {**policy_value['resource_limits'],
+                                           'max_expected_tests': len(test_ids)}
+        discovery = {'repository': '101steeps/windknot-sdlc', 'proposed_scope': {'spec': {
+            'source': 'scripts/lite_opencode_discovery.py', 'symbol': 'issue_content'}}}
+        capability = {'engineer_digest': ENGINEER, 'allow_local_commit': True,
+                      'verification': verification, 'review': review}
+        proposal = {'capability': capability}
+        self.assertTrue(delivery.standing_mission_fits(policy_value, discovery, proposal))
+        for mutate in (
+            lambda p: p['capability']['verification']['allowed_skips'].update(
+                {'extra.Test.test_skip': 'new skip'}),
+            lambda p: p['capability']['verification'].update(integration_authority='untrusted'),
+            lambda p: p['capability']['verification'].update(expected_tests=float(len(test_ids))),
+            lambda p: p['capability']['verification']['test_ids'].append('test.extra.Test.test_added'),
+            lambda p: p['capability']['review'].update(disclosure='unapproved disclosure'),
+        ):
+            changed = json.loads(json.dumps(proposal))
+            mutate(changed)
+            self.assertFalse(delivery.standing_mission_fits(policy_value, discovery, changed))
+
+        atomic_json(self.home / 'consumer.json', {})
+        atomic_json(self.home / 'policy.json', {
+            'consumer_sha256': digest((self.home / 'consumer.json').read_bytes())})
+        with patch.object(delivery.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
+                patch('builtins.print'):
+            delivery.approve_standing_policy(
+                self.home, 'candidate', 'runtime', policy_value, lambda _: True)
+        proposal_id = 'e' * 64
+        enrollment_dir = self.home / 'state/enrollments' / proposal_id
+        documents, registries = {}, {}
+        for name in ('github', 'roots', 'policies'):
+            data = {'fixture': name}
+            documents[name] = data
+            registries[name] = {'path': str(enrollment_dir / (name + '.json')),
+                                'sha256': digest(delivery.encode(data) + b'\n')}
+        capability.update(version=1, runtime='runtime', mission_id='2' * 32,
+                          registries=registries)
+        proposal = {'proposal_id': proposal_id, 'capability': capability, 'documents': documents,
+                    'capability_sha256': digest(delivery.encode(capability) + b'\n')}
+        with patch.object(delivery.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
+                patch('builtins.print'):
+            receipt = delivery.approve_enrollment(
+                self.home, 'candidate', discovery, proposal,
+                lambda: (discovery, proposal), lambda _: self.fail('standing authority prompted owner'))
+        self.assertEqual(receipt['approval_provenance']['kind'], 'standing_policy')
+        self.assertNotIn('operator', receipt)
 
     @unittest.skipIf(os.name == 'nt', 'owner terminal enrollment is Linux-only')
     def test_compliant_enrollment_records_standing_provenance_without_owner_prompt(self):
@@ -100,8 +191,7 @@ class StandingMissionAuthorityTests(unittest.TestCase):
                                 'sha256': digest(raw)}
         capability = {'version': 1, 'runtime': 'runtime', 'mission_id': '1' * 32,
             'engineer_digest': ENGINEER, 'registries': registries, 'allow_local_commit': True,
-            'review': {'kind': 'local', 'digest': REVIEWER},
-            'verification': {'kind': 'python311-unittest', 'expected_tests': 12}}
+            'review': self.local_review(), 'verification': self.legacy_verification()}
         proposal = {'proposal_id': proposal_id, 'capability': capability, 'documents': documents,
                     'capability_sha256': digest(delivery.encode(capability) + b'\n')}
         with patch.object(delivery.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
