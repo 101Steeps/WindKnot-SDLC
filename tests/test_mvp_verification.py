@@ -19,6 +19,144 @@ ENGINEER = 'a' * 64
 REVIEWER = 'b' * 64
 
 
+class StandingMissionAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.policy = {
+            'schema': 1,
+            'repositories': ['example/fixture'],
+            'engineering_scope': [{'source': 'example.py', 'symbol': 'select'}],
+            'model_roles': {'planner': 'none', 'engineer': ENGINEER, 'reviewer': REVIEWER},
+            'execution_privileges': ['approved_verification', 'local_commit'],
+            'review_disclosure': 'local_only',
+            'resource_limits': {'max_expected_tests': 20, 'max_inference_calls': 12,
+                'max_generated_tokens': 24000, 'max_elapsed_seconds': 780, 'max_prompt_bytes': 14000}}
+
+    @unittest.skipIf(os.name == 'nt', 'owner terminal enrollment is Linux-only')
+    def test_standing_policy_requires_explicit_owner_confirmation_and_is_pinned(self):
+        atomic_json(self.home / 'consumer.json', {})
+        atomic_json(self.home / 'policy.json', {'consumer_sha256': digest((self.home / 'consumer.json').read_bytes())})
+        with patch.object(delivery.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
+                patch('builtins.print'):
+            with self.assertRaisesRegex(ValueError, 'owner_approval_denied'):
+                delivery.approve_standing_policy(self.home, 'candidate', 'runtime', self.policy, lambda _: False)
+            self.assertFalse((self.home / 'standing-policy.json').exists())
+            expected = digest(delivery.encode(self.policy) + b'\n')
+            self.assertEqual(delivery.approve_standing_policy(
+                self.home, 'candidate', 'runtime', self.policy,
+                lambda fingerprint: fingerprint == expected), expected)
+        approved, policy_hash, approval_hash = delivery.standing_policy(self.home)
+        self.assertEqual((approved, policy_hash), (self.policy, expected))
+        self.assertEqual(approval_hash, delivery.document(self.home / 'standing-policy-approval.json')[1])
+        receipt, _ = delivery.document(self.home / 'standing-policy-approval.json')
+        self.assertEqual(receipt['kind'], 'interactive_owner_approval')
+
+    def test_standing_policy_binds_repository_scope_roles_and_limits(self):
+        discovery = {'repository': 'example/fixture', 'proposed_scope': {'spec': {
+            'source': 'example.py', 'symbol': 'select'}}}
+        proposal = {'capability': {'engineer_digest': ENGINEER,
+            'review': {'kind': 'local', 'digest': REVIEWER}, 'allow_local_commit': True,
+            'verification': {'kind': 'python311-unittest', 'expected_tests': 12}}}
+        self.assertTrue(delivery.standing_mission_fits(self.policy, discovery, proposal))
+        mutations = [
+            ('repository', lambda d, p: d.update(repository='other/repo')),
+            ('scope', lambda d, p: d['proposed_scope']['spec'].update(symbol='other')),
+            ('engineer', lambda d, p: p['capability'].update(engineer_digest='c' * 64)),
+            ('reviewer', lambda d, p: p['capability']['review'].update(digest='c' * 64)),
+            ('cloud', lambda d, p: p['capability'].update(review={'kind': 'cloud'})),
+            ('tests', lambda d, p: p['capability']['verification'].update(expected_tests=21)),
+            ('integration', lambda d, p: p['capability']['verification'].update(
+                kind='python314-unittest-scoped', integration_authority='trusted-local-operator-host-docker')),
+        ]
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                candidate_discovery = json.loads(json.dumps(discovery))
+                candidate_proposal = json.loads(json.dumps(proposal))
+                mutate(candidate_discovery, candidate_proposal)
+                self.assertFalse(delivery.standing_mission_fits(
+                    self.policy, candidate_discovery, candidate_proposal))
+
+    @unittest.skipIf(os.name == 'nt', 'owner terminal enrollment is Linux-only')
+    def test_compliant_enrollment_records_standing_provenance_without_owner_prompt(self):
+        consumer_path = self.home / 'consumer.json'
+        atomic_json(consumer_path, {})
+        atomic_json(self.home / 'policy.json', {'consumer_sha256': digest(consumer_path.read_bytes())})
+        with patch.object(delivery.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
+                patch('builtins.print'):
+            delivery.approve_standing_policy(self.home, 'candidate', 'runtime', self.policy, lambda _: True)
+        discovery = {'repository': 'example/fixture', 'proposed_scope': {'spec': {
+            'source': 'example.py', 'symbol': 'select'}}}
+        proposal_id = 'f' * 64
+        enrollment_dir = self.home / 'state/enrollments' / proposal_id
+        documents = {}
+        registries = {}
+        for name in ('github', 'roots', 'policies'):
+            data = {'fixture': name}
+            raw = delivery.encode(data) + b'\n'
+            documents[name] = data
+            registries[name] = {'path': str(enrollment_dir / (name + '.json')),
+                                'sha256': digest(raw)}
+        capability = {'version': 1, 'runtime': 'runtime', 'mission_id': '1' * 32,
+            'engineer_digest': ENGINEER, 'registries': registries, 'allow_local_commit': True,
+            'review': {'kind': 'local', 'digest': REVIEWER},
+            'verification': {'kind': 'python311-unittest', 'expected_tests': 12}}
+        proposal = {'proposal_id': proposal_id, 'capability': capability, 'documents': documents,
+                    'capability_sha256': digest(delivery.encode(capability) + b'\n')}
+        with patch.object(delivery.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
+                patch('builtins.print'):
+            receipt = delivery.approve_enrollment(self.home, 'candidate', discovery, proposal,
+                lambda: (discovery, proposal), lambda _: self.fail('standing authority prompted owner'))
+        expected = {'kind': 'standing_policy',
+            'policy_sha256': delivery.document(self.home / 'standing-policy.json')[1],
+            'policy_approval_sha256': delivery.document(self.home / 'standing-policy-approval.json')[1],
+            'mission_capability_sha256': proposal['capability_sha256']}
+        self.assertEqual(receipt['approval_provenance'], expected)
+        self.assertNotIn('operator', receipt)
+        self.assertEqual(receipt['enrollment_operator']['uid'], os.getuid())
+        self.assertEqual(delivery.capability(self.home, 'runtime')[0]['mission_id'], '1' * 32)
+        owner, _ = delivery.document(self.home / 'policy.json')
+        original_policy = (self.home / 'standing-policy.json').read_bytes()
+        revoked = {key: value for key, value in owner.items()
+                   if key not in ('standing_policy_sha256', 'standing_policy_approval_sha256')}
+        atomic_json(self.home / 'policy.json', revoked)
+        with self.assertRaisesRegex(ValueError, 'standing_authority_revoked'):
+            delivery.capability(self.home, 'runtime')
+        atomic_json(self.home / 'policy.json', owner)
+        altered = dict(self.policy)
+        altered['engineering_scope'] = [{'source': 'example.py', 'symbol': 'other'}]
+        atomic_json(self.home / 'standing-policy.json', altered)
+        with self.assertRaisesRegex(ValueError, 'standing_authority_revoked'):
+            delivery.capability(self.home, 'runtime')
+        (self.home / 'standing-policy.json').write_bytes(original_policy)
+        approval_path = self.home / 'standing-policy-approval.json'
+        approval, _ = delivery.document(approval_path)
+        atomic_json(approval_path, {**approval, 'time': 'altered'})
+        with self.assertRaisesRegex(ValueError, 'standing_authority_revoked'):
+            delivery.capability(self.home, 'runtime')
+        updated_policy = dict(self.policy)
+        updated_policy['engineering_scope'] = [{'source': 'example.py', 'symbol': 'other'}]
+        with patch.object(delivery.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
+                patch('builtins.print'):
+            delivery.approve_standing_policy(self.home, 'candidate', 'runtime', updated_policy, lambda _: True)
+        with self.assertRaisesRegex(ValueError, 'standing_authority_revoked'):
+            delivery.capability(self.home, 'runtime')
+        self.assertEqual(delivery.historical_capability(
+            self.home, 'runtime', proposal['capability_sha256'])[2],
+            delivery.document(enrollment_dir / 'approval.json')[1])
+
+    def test_standing_policy_rejects_expanded_or_malformed_authority(self):
+        for changed in (
+            {**self.policy, 'execution_privileges': ['local_commit', 'publication']},
+            {**self.policy, 'model_roles': {**self.policy['model_roles'], 'planner': ENGINEER}},
+            {**self.policy, 'resource_limits': {**self.policy['resource_limits'], 'max_elapsed_seconds': 781}},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(ValueError, 'invalid_standing_policy'):
+                    delivery.validate_standing_policy(changed)
+
+
 class ScriptedEngineer:
     identity = {'digest': ENGINEER}
 

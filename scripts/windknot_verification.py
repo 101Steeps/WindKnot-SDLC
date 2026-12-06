@@ -75,13 +75,13 @@ def capability(home, runtime):
             'consumer_capability_not_approved')
     validate_capability(value, runtime)
     if value.get('mission_id') is not None:
-        approved, _, approval_hash = historical_capability(home, runtime, fingerprint)
+        approved, _, approval_hash = historical_capability(home, runtime, fingerprint, owner=owner)
         require(approved == value and owner.get('mission_approval_sha256') == approval_hash,
                 'mission_approval_changed')
     return value, fingerprint
 
 
-def historical_capability(home, runtime, expected):
+def historical_capability(home, runtime, expected, owner=None):
     """Resolve an approved receipt for inspection, never for dispatch."""
     require(isinstance(expected, str) and re.fullmatch(r'[a-f0-9]{64}', expected),
             'invalid_consumer_capability')
@@ -105,6 +105,39 @@ def historical_capability(home, runtime, expected):
                     and proposal.get('capability_sha256') == expected
                     and digest(encode(value) + b'\n') == expected,
                     'historical_approval_changed')
+            provenance = receipt.get('approval_provenance')
+            previous_policy_path, previous_consumer_path = path / 'previous-policy.json', path / 'previous-consumer.json'
+            previous_policy = None
+            if previous_policy_path.is_file() and previous_consumer_path.is_file():
+                previous_policy, previous_policy_hash = document(previous_policy_path)
+                previous_consumer, previous_consumer_hash = document(previous_consumer_path)
+                require(receipt.get('previous_policy_sha256') == previous_policy_hash
+                        and previous_policy.get('consumer_sha256') == previous_consumer_hash,
+                        'historical_approval_changed')
+            else:
+                require(provenance is None, 'historical_approval_changed')
+            if provenance is not None:
+                require(isinstance(provenance, dict) and provenance.get('kind') == 'standing_policy'
+                        and provenance.get('mission_capability_sha256') == expected,
+                        'historical_approval_changed')
+                approved_policy, policy_hash = document(path / 'standing-policy.json')
+                policy_receipt, policy_receipt_hash = document(path / 'standing-policy-approval.json')
+                validate_standing_policy(approved_policy)
+                validate_standing_approval(policy_receipt, policy_hash)
+                require(policy_hash == provenance.get('policy_sha256')
+                        and policy_receipt_hash == provenance.get('policy_approval_sha256')
+                        and previous_policy is not None
+                        and previous_policy.get('standing_policy_sha256') == policy_hash
+                        and previous_policy.get('standing_policy_approval_sha256') == policy_receipt_hash,
+                        'historical_approval_changed')
+                if owner is not None:
+                    try:
+                        _, current_policy_hash, current_approval_hash = standing_policy(home)
+                    except (OSError, ValueError):
+                        raise ValueError('standing_authority_revoked') from None
+                    require(current_policy_hash == provenance['policy_sha256']
+                            and current_approval_hash == provenance['policy_approval_sha256'],
+                            'standing_authority_revoked')
             if 'local_requirement' in value:
                 discovery, _ = document(path / 'discovery.json')
                 require(discovery.get('local_requirement') == value['local_requirement']
@@ -2174,12 +2207,135 @@ def capability_proposal(discovery, home, expected_tests, qualification_path,
             'capability': capability_value, 'capability_sha256': digest(encode(capability_value) + b'\n')}
 
 
+def validate_standing_policy(value):
+    """Validate the owner-authored bounds for routine mission enrollment."""
+    require(isinstance(value, dict) and set(value) == {
+        'schema', 'repositories', 'engineering_scope', 'model_roles',
+        'execution_privileges', 'review_disclosure', 'resource_limits'},
+        'invalid_standing_policy')
+    require(type(value['schema']) is int and value['schema'] == 1, 'invalid_standing_policy')
+    repositories = value['repositories']
+    require(isinstance(repositories, list) and repositories and repositories == sorted(set(repositories))
+            and all(isinstance(item, str) and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', item)
+                    for item in repositories), 'invalid_standing_policy')
+    scope = value['engineering_scope']
+    require(isinstance(scope, list) and scope and all(isinstance(item, dict)
+            and set(item) == {'source', 'symbol'} and isinstance(item['source'], str)
+            and isinstance(item['symbol'], str) for item in scope)
+            and scope == sorted(scope, key=lambda item: (item['source'], item['symbol']))
+            and len({(item['source'], item['symbol']) for item in scope}) == len(scope),
+            'invalid_standing_policy')
+    roles = value['model_roles']
+    require(isinstance(roles, dict) and set(roles) == {'planner', 'engineer', 'reviewer'}
+            and roles['planner'] == 'none'
+            and all(isinstance(roles[name], str) and re.fullmatch(r'[a-f0-9]{64}', roles[name])
+                    for name in ('engineer', 'reviewer')), 'invalid_standing_policy')
+    privileges = value['execution_privileges']
+    require(privileges == ['approved_verification', 'local_commit'], 'invalid_standing_policy')
+    require(value['review_disclosure'] in ('local_only', 'approved_issue_scope_candidate_and_verification'),
+            'invalid_standing_policy')
+    limits = value['resource_limits']
+    require(isinstance(limits, dict) and set(limits) == {
+        'max_expected_tests', 'max_inference_calls', 'max_generated_tokens',
+        'max_elapsed_seconds', 'max_prompt_bytes'}
+        and all(type(number) is int and number > 0 for number in limits.values())
+        and limits['max_inference_calls'] == 12 and limits['max_generated_tokens'] == 24000
+        and limits['max_elapsed_seconds'] == 780 and limits['max_prompt_bytes'] == 14000,
+        'invalid_standing_policy')
+    return value
+
+
+def validate_standing_approval(receipt, fingerprint):
+    require(isinstance(receipt, dict) and receipt.get('schema') == 1
+            and receipt.get('kind') == 'interactive_owner_approval'
+            and receipt.get('policy_sha256') == fingerprint
+            and isinstance(receipt.get('operator'), dict)
+            and type(receipt['operator'].get('uid')) is int
+            and isinstance(receipt['operator'].get('name'), str)
+            and isinstance(receipt.get('time'), str), 'standing_policy_approval_changed')
+    return receipt
+
+
+def standing_policy(home):
+    owner, _ = document(home / 'policy.json')
+    path = home / 'standing-policy.json'
+    value, fingerprint = document(path)
+    validate_standing_policy(value)
+    require(owner.get('standing_policy_sha256') == fingerprint,
+            'standing_policy_not_owner_approved')
+    receipt, receipt_hash = document(home / 'standing-policy-approval.json')
+    validate_standing_approval(receipt, fingerprint)
+    require(owner.get('standing_policy_approval_sha256') == receipt_hash, 'standing_policy_approval_changed')
+    return value, fingerprint, receipt_hash
+
+
+def approve_standing_policy(home, candidate, runtime, value, confirm):
+    """Explicitly pin a standing policy through the existing owner terminal gate."""
+    validate_standing_policy(value)
+    fingerprint = digest(encode(value) + b'\n')
+    print(json.dumps({'standing_policy': value, 'policy_sha256': fingerprint}, indent=2), flush=True)
+    require(confirm(fingerprint), 'owner_approval_denied')
+    with lock(consumer.safe(home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(home / 'state.lock', 'runtime_state_busy_retry'):
+        identity, _ = Store(home).load('candidate', candidate)
+        require(identity['source_sha256'] == runtime, 'runtime_snapshot_identity_changed')
+        owner, _ = document(home / 'policy.json')
+        _, current_hash = document(home / 'consumer.json')
+        require(isinstance(owner, dict), 'invalid_owner_policy')
+        require(owner.get('consumer_sha256') == current_hash, 'existing_consumer_approval_preserved')
+        import pwd
+        uid = os.getuid()
+        require(uid == os.geteuid(), 'operator_identity_mismatch')
+        atomic_json(home / 'standing-policy.json', value)
+        receipt = {'schema': 1, 'kind': 'interactive_owner_approval',
+                   'policy_sha256': fingerprint, 'operator': {'uid': uid, 'name': pwd.getpwuid(uid).pw_name},
+                   'time': datetime.now(timezone.utc).isoformat()}
+        atomic_json(home / 'standing-policy-approval.json', receipt)
+        owner.update(standing_policy_sha256=fingerprint,
+                     standing_policy_approval_sha256=digest((home / 'standing-policy-approval.json').read_bytes()))
+        atomic_json(home / 'policy.json', owner)
+    return fingerprint
+
+
+def standing_mission_fits(policy_value, discovery, proposal):
+    """Bind a mission to the narrow standing policy; caller uses interactive approval on exceptions."""
+    validate_standing_policy(policy_value)
+    capability_value = proposal['capability']
+    spec = discovery['proposed_scope']['spec']
+    review = capability_value['review']
+    limits = policy_value['resource_limits']
+    verification = capability_value.get('verification', {})
+    return (discovery['repository'] in policy_value['repositories']
+            and {'source': spec['source'], 'symbol': spec['symbol']} in policy_value['engineering_scope']
+            and capability_value['engineer_digest'] == policy_value['model_roles']['engineer']
+            and review.get('digest') == policy_value['model_roles']['reviewer']
+            and review.get('kind') != 'cloud'
+            and policy_value['review_disclosure'] == 'local_only'
+            and capability_value.get('allow_local_commit') is True
+            and verification.get('kind') in {'python311-unittest', 'python311-unittest-nested',
+                'python314-unittest-nested'}
+            and not any(key in verification for key in ('allowed_skips', 'integration_authority',
+                                                         'symbol_replacement'))
+            and verification.get('expected_tests', 0) <= limits['max_expected_tests'])
+
+
 def approve_enrollment(home, candidate, initial_discovery, initial_proposal, refresh, confirm):
     """Install a separately confirmed proposal under the owner's existing policy pin."""
     proposal_hash = digest(encode(initial_proposal))
     print(json.dumps({'discovery': initial_discovery, 'proposal': initial_proposal,
                       'proposal_sha256': proposal_hash}, indent=2, allow_nan=False), flush=True)
-    require(confirm(initial_proposal['capability_sha256']), 'owner_approval_denied')
+    standing = None
+    if (home / 'standing-policy.json').exists():
+        try:
+            standing = standing_policy(home)
+        except (OSError, ValueError):
+            # A stale or malformed policy never grants authority; this mission
+            # can proceed only through the ordinary explicit owner confirmation.
+            standing = None
+    auto_authorized = (standing is not None and standing_mission_fits(
+        standing[0], initial_discovery, initial_proposal))
+    if not auto_authorized:
+        require(confirm(initial_proposal['capability_sha256']), 'owner_approval_denied')
     with lock(consumer.safe(home / 'state/consumer.lock'), 'consumer_busy'), \
             lock(home / 'state.lock', 'runtime_state_busy_retry'):
         identity, _ = Store(home).load('candidate', candidate)
@@ -2188,6 +2344,8 @@ def approve_enrollment(home, candidate, initial_discovery, initial_proposal, ref
         discovery, proposal = refresh()
         require(discovery == initial_discovery and proposal == initial_proposal,
                 'enrollment_proposal_changed')
+        if auto_authorized:
+            require(standing_policy(home) == standing, 'standing_policy_changed')
         Store(home).load('candidate', candidate, identity)
         directory = home / 'state' / 'enrollments' / proposal['proposal_id']
         consumer.safe(directory.parent).mkdir(parents=True, exist_ok=True)
@@ -2218,9 +2376,16 @@ def approve_enrollment(home, candidate, initial_discovery, initial_proposal, ref
             require(uid == os.geteuid(), 'operator_identity_mismatch')
             receipt = {'schema': 1, 'proposal_sha256': proposal_hash, 'proposal_id': proposal['proposal_id'],
                        'capability_sha256': proposal['capability_sha256'],
-                       'operator': {'uid': uid, 'name': pwd.getpwuid(uid).pw_name},
-                       'time': datetime.now(timezone.utc).isoformat(),
                        'previous_policy_sha256': owner_hash, 'capability': proposal['capability']}
+            if auto_authorized:
+                receipt['enrollment_operator'] = {'uid': uid, 'name': pwd.getpwuid(uid).pw_name}
+                receipt['enrolled_at'] = datetime.now(timezone.utc).isoformat()
+                receipt['approval_provenance'] = {'kind': 'standing_policy',
+                    'policy_sha256': standing[1], 'policy_approval_sha256': standing[2],
+                    'mission_capability_sha256': proposal['capability_sha256']}
+            else:
+                receipt['operator'] = {'uid': uid, 'name': pwd.getpwuid(uid).pw_name}
+                receipt['time'] = datetime.now(timezone.utc).isoformat()
             with TemporaryDirectory(prefix='.enrollment-', dir=directory.parent) as temporary:
                 staging = Path(temporary) / 'bundle'
                 staging.mkdir(mode=0o700)
@@ -2231,6 +2396,10 @@ def approve_enrollment(home, candidate, initial_discovery, initial_proposal, ref
                 atomic_json(staging / 'proposal.json', proposal)
                 atomic_json(staging / 'discovery.json', discovery)
                 atomic_json(staging / 'approval.json', receipt)
+                if auto_authorized:
+                    (staging / 'standing-policy.json').write_bytes((home / 'standing-policy.json').read_bytes())
+                    (staging / 'standing-policy-approval.json').write_bytes(
+                        (home / 'standing-policy-approval.json').read_bytes())
                 (staging / 'previous-policy.json').write_bytes((home / 'policy.json').read_bytes())
                 (staging / 'previous-consumer.json').write_bytes((home / 'consumer.json').read_bytes())
                 require(digest((staging / 'previous-policy.json').read_bytes()) == owner_hash
@@ -2248,6 +2417,11 @@ def approve_enrollment(home, candidate, initial_discovery, initial_proposal, ref
                     and receipt.get('capability') == proposal['capability']
                     and receipt.get('capability_sha256') == proposal['capability_sha256'],
                     'enrollment_recovery_changed')
+            if auto_authorized:
+                require(receipt.get('approval_provenance') == {'kind': 'standing_policy',
+                        'policy_sha256': standing[1], 'policy_approval_sha256': standing[2],
+                        'mission_capability_sha256': proposal['capability_sha256']},
+                        'enrollment_recovery_changed')
         previous, previous_hash = document(directory / 'previous-policy.json')
         old, old_hash = document(directory / 'previous-consumer.json')
         require(isinstance(previous, dict) and isinstance(old, dict)
@@ -2312,7 +2486,7 @@ def proposed_scope(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('operation', choices=('run', 'run-status', 'resume', 'integrate', 'review-submit', 'resolve', 'reconcile-integration', 'diagnose', 'enroll-propose', 'enroll-approve',
+    parser.add_argument('operation', choices=('run', 'run-status', 'resume', 'integrate', 'review-submit', 'resolve', 'reconcile-integration', 'diagnose', 'standing-policy-approve', 'enroll-propose', 'enroll-approve',
                                               'external-propose', 'external-approve', 'external-resume', 'external-status', 'external-integrate'))
     parser.add_argument('url', nargs='?')
     parser.add_argument('--home', type=Path, required=True)
@@ -2320,6 +2494,7 @@ def main():
     parser.add_argument('--repository-root', type=Path)
     parser.add_argument('--local-requirement', type=Path)
     parser.add_argument('--scope-file', type=Path)
+    parser.add_argument('--standing-policy', type=Path)
     parser.add_argument('--mission-id')
     parser.add_argument('--resolution', choices=('accepted', 'abandoned'))
     parser.add_argument('--attempt-id')
@@ -2347,6 +2522,13 @@ def main():
         parser.add_argument('--' + flag)
     args = parser.parse_args()
     try:
+        if args.operation == 'standing-policy-approve':
+            require(args.candidate is not None and args.standing_policy is not None, 'standing_policy_inputs_missing')
+            value = document(args.standing_policy)[0]
+            fingerprint = approve_standing_policy(args.home, args.candidate, args.runtime, value,
+                                                  interactive_confirmation)
+            print(json.dumps({'status': 'approved', 'policy_sha256': fingerprint}))
+            return 0
         if args.operation == 'diagnose':
             return diagnose(args.home, args.runtime)
         if args.operation in ('enroll-propose', 'enroll-approve'):

@@ -496,6 +496,9 @@ def main():
                      'test-requirement', 'regression-args', 'regression-baseline',
                      'regression-expected', 'compatibility'):
             enroll.add_argument('--' + flag)
+    standing = commands.add_parser('standing-policy-approve')
+    standing.add_argument('--candidate', required=True, metavar='COMMIT')
+    standing.add_argument('--standing-policy', required=True, type=Path)
     args = parser.parse_args()
     home = Path(__file__).resolve().parents[1]
     if args.command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration') and args.install_root is not None:
@@ -549,6 +552,14 @@ def main():
                 if value is not None:
                     arguments.extend(['--' + name.replace('_', '-'), value])
             result = subprocess.run(arguments, cwd=source, timeout=60)
+            return result.returncode
+        elif command == 'standing-policy-approve':
+            identity, source, _ = runtime.select('candidate', args.candidate, headless=True)
+            result = subprocess.run([sys.executable, '-I', '-B',
+                str(source / 'scripts/windknot_verification.py'), 'standing-policy-approve',
+                '--home', str(home), '--runtime', identity['source_sha256'],
+                '--candidate', args.candidate, '--standing-policy', str(args.standing_policy)],
+                cwd=source, timeout=60)
             return result.returncode
         elif command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration'):
             selected_policy, _ = load_policy(home, headless=True)
