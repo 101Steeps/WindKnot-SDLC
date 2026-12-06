@@ -465,8 +465,8 @@ def main():
             operation.add_argument('--continuation-sha256')
         if command == 'integrate':
             operation.add_argument('--execute-trusted-integration', action='store_true')
-        if command == 'review-submit':
-            operation.add_argument('--review-file', type=Path, required=True)
+        if command in ('resume', 'review-submit'):
+            operation.add_argument('--review-file', type=Path, required=command == 'review-submit')
         if command == 'resolve':
             operation.add_argument('--resolution', choices=('accepted', 'abandoned'), required=True)
         if command == 'reconcile-integration':
@@ -564,7 +564,7 @@ def main():
                          args.issue_url, '--home', str(home), '--runtime', identity['source_sha256']]
             if command == 'integrate' and args.execute_trusted_integration:
                 arguments.append('--execute-trusted-integration')
-            if command == 'review-submit':
+            if command in ('resume', 'review-submit') and args.review_file is not None:
                 arguments.extend(['--review-file', str(args.review_file)])
             if command == 'run-status' and args.mission_id is not None:
                 arguments.extend(['--mission-id', args.mission_id])
@@ -575,7 +575,7 @@ def main():
             if command in ('run-status', 'resolve', 'reconcile-integration') and args.continuation_sha256 is not None:
                 arguments.extend(['--continuation-sha256', args.continuation_sha256])
             result = subprocess.run(arguments,
-                                    cwd=source, timeout=3600)
+                                    cwd=source, timeout=7500 if command == 'resume' else 3600)
             return result.returncode
         elif command == 'status':
             runtime.status(headless=args.headless)

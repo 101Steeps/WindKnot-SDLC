@@ -645,6 +645,9 @@ class DeliveryIntegrationTests(unittest.TestCase):
                     delivery.reconcile_integration(run, first_attempt.name, lambda _: True)
                 else:
                     self.assertEqual(json.loads((first_attempt / 'finished.json').read_bytes())['status'], 'failed')
+                with self.assertRaisesRegex(ValueError, 'integration_requires_explicit_recovery'):
+                    delivery.trusted_integration(run, automatic=True)
+                self.assertEqual(len(list(attempts.iterdir())), 1)
                 if finished_boundary:
                     write = delivery.atomic_json
                     def interrupt_state(path, value):
@@ -666,7 +669,7 @@ class DeliveryIntegrationTests(unittest.TestCase):
                             raise AssertionError('integration replayed')
                         return real_run(command, *args, **kwargs)
                     with patch.object(subprocess, 'run', side_effect=no_driver):
-                        outcome = delivery.trusted_integration(run)
+                        outcome = delivery.trusted_integration(run, automatic=True)
                 else:
                     with patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
                         outcome = delivery.trusted_integration(run)
