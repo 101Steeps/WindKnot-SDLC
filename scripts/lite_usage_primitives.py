@@ -152,8 +152,23 @@ def interval_delta(start, end):
             return None
         return val
 
+    keys = ('input', 'cached_input', 'output', 'reasoning_output', 'cache_write_input')
+    values = [value for key in keys for value in (left.get(key), right.get(key))]
+    if any(value is not None and type(value) is not int for value in values):
+        return None
+    if any(value is not None and value < 0 for value in values):
+        return None
+
+    for observation in (left, right):
+        input_count, cached_input = observation.get('input'), observation.get('cached_input')
+        output_count, reasoning_output = observation.get('output'), observation.get('reasoning_output')
+        if input_count is not None and cached_input is not None and cached_input > input_count:
+            return None
+        if output_count is not None and reasoning_output is not None and reasoning_output > output_count:
+            return None
+
     deltas = []
-    for key in ('input', 'cached_input', 'output', 'reasoning_output', 'cache_write_input'):
+    for key in keys:
         a_raw, b_raw = left.get(key), right.get(key)
         a, b = validate_counter(a_raw), validate_counter(b_raw)
         
@@ -163,14 +178,6 @@ def interval_delta(start, end):
             return None
             
         if a is not None and b is not None:
-            if key == 'input' and b > a:
-                return None
-            if key == 'cached_input' and b > a:
-                return None
-            if key == 'output' and b > a:
-                return None
-            if key == 'reasoning_output' and b > a:
-                return None
             if b < a:
                 return None
                 
