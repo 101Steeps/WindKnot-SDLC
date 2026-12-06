@@ -129,7 +129,10 @@ def interval_delta(start, end):
     """Subtract cumulative observations only within an ordered, continuous stream."""
     if not all(isinstance(item, dict) for item in (start, end)):
         return None
-    if not start.get('source_id') or start['source_id'] != end.get('source_id'):
+    source_id_start = start.get('source_id')
+    source_id_end = end.get('source_id')
+    if not isinstance(source_id_start, str) or not source_id_start or \
+       not isinstance(source_id_end, str) or source_id_start != source_id_end:
         return None
     if type(start.get('epoch')) is not int or start['epoch'] < 0 or type(end.get('epoch')) is not int:
         return None
