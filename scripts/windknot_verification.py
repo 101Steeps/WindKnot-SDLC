@@ -11,6 +11,7 @@ import shutil
 import sys
 import subprocess
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -44,15 +45,15 @@ def local_requirement(path):
             'requirements': value}
 
 
-def capability(home, runtime):
-    """Only an owner policy pin authorizes executable consumer access."""
-    owner, _ = document(home / 'policy.json')
-    value, fingerprint = document(home / 'consumer.json')
-    require(isinstance(owner, dict) and isinstance(value, dict), 'invalid_consumer_capability')
-    require(owner.get('consumer_sha256') == fingerprint, 'consumer_capability_not_approved')
+def validate_capability(value, runtime):
+    require(isinstance(value, dict), 'invalid_consumer_capability')
     require(type(value.get('version')) is int and value['version'] == 1
             and value.get('runtime') == runtime,
             'consumer_runtime_mismatch')
+    if 'mission_id' in value:
+        require(isinstance(value['mission_id'], str)
+                and re.fullmatch(r'[a-f0-9]{32}', value['mission_id']),
+                'invalid_mission_identity')
     require(re.fullmatch(r'[a-f0-9]{64}', value.get('engineer_digest', '')) is not None,
             'engineer_identity_missing')
     require(isinstance(value.get('registries'), dict)
@@ -63,19 +64,69 @@ def capability(home, runtime):
                 'invalid_consumer_registries')
         _, actual = document(entry['path'])
         require(actual == entry['sha256'], 'consumer_registry_changed')
+    return value
+
+
+def capability(home, runtime):
+    """Only an owner policy pin authorizes executable consumer access."""
+    owner, _ = document(home / 'policy.json')
+    value, fingerprint = document(home / 'consumer.json')
+    require(isinstance(owner, dict) and owner.get('consumer_sha256') == fingerprint,
+            'consumer_capability_not_approved')
+    validate_capability(value, runtime)
+    if value.get('mission_id') is not None:
+        approved, _, approval_hash = historical_capability(home, runtime, fingerprint)
+        require(approved == value and owner.get('mission_approval_sha256') == approval_hash,
+                'mission_approval_changed')
     return value, fingerprint
+
+
+def historical_capability(home, runtime, expected):
+    """Resolve an approved receipt for inspection, never for dispatch."""
+    require(isinstance(expected, str) and re.fullmatch(r'[a-f0-9]{64}', expected),
+            'invalid_consumer_capability')
+    directory = consumer.safe(home / 'state/enrollments')
+    matches = []
+    if directory.exists():
+        for path in directory.iterdir():
+            if not path.is_dir() or not re.fullmatch(r'[a-f0-9]{64}', path.name):
+                continue
+            receipt_path = path / 'approval.json'
+            if not receipt_path.exists():
+                continue
+            receipt, receipt_hash = document(receipt_path)
+            if receipt.get('capability_sha256') != expected:
+                continue
+            proposal, _ = document(path / 'proposal.json')
+            value = receipt.get('capability')
+            require(receipt.get('proposal_id') == path.name == proposal.get('proposal_id')
+                    and receipt.get('proposal_sha256') == digest(encode(proposal))
+                    and proposal.get('capability') == value
+                    and proposal.get('capability_sha256') == expected
+                    and digest(encode(value) + b'\n') == expected,
+                    'historical_approval_changed')
+            if 'local_requirement' in value:
+                discovery, _ = document(path / 'discovery.json')
+                require(discovery.get('local_requirement') == value['local_requirement']
+                        and digest(consumer.encode(discovery['requirements'])) == proposal['requirements_sha256'],
+                        'historical_approval_changed')
+            matches.append((validate_capability(value, runtime), receipt_hash))
+    require(len(matches) == 1, 'historical_approval_missing_or_ambiguous')
+    return matches[0][0], expected, matches[0][1]
 
 
 @contextmanager
 def configuration(home, value):
     """Reuse the existing registry schemas and receipt readers in private storage."""
+    mission_id = value.get('mission_id')
+    mission_root = home / 'state' / 'missions' / mission_id if mission_id else home / 'state'
     assignments = [
         (github, 'REGISTRY', Path(value['registries']['github']['path'])),
         (consumer, 'ROOTS', Path(value['registries']['roots']['path'])),
         (policy, 'POLICIES', Path(value['registries']['policies']['path'])),
-        (policy, 'PROPOSALS', home / 'state/admissions'),
-        (consumer, 'WORK', home / 'state/consumers'),
-        (lite, 'STORE', home / 'state/lite'),
+        (policy, 'PROPOSALS', mission_root / 'admissions'),
+        (consumer, 'WORK', mission_root / 'consumers'),
+        (lite, 'STORE', mission_root / 'lite'),
         (consumer, 'DOCKER', value.get('tools', {}).get('docker', {}).get('path', 'docker')),
         (consumer, 'DOCKER_HOST', value.get('tools', {}).get('docker', {}).get('endpoint')),
         (consumer, 'DOCKER_CONFIG', home / 'state/docker-config'),
@@ -153,36 +204,74 @@ def admitted(url, value):
 
 
 class IssueRun:
-    def __init__(self, home, url, runtime):
+    def __init__(self, home, url, runtime, mission_id=None, historical=False):
         self.home = Path(home)
         self.url = url
         self.runtime = runtime
         identity, number = github.issue_identity(url)
         require(url == github.canonical_issue_url(identity, number), 'noncanonical_issue_url')
-        self.key = digest(url.encode('ascii'))
+        require(mission_id is None or isinstance(mission_id, str)
+                and re.fullmatch(r'[a-f0-9]{32}', mission_id), 'invalid_mission_identity')
+        self.mission_id = mission_id
+        self.historical = historical
+        self.continuation = None
+        self.key = digest((url + ('\0' + mission_id if mission_id else '')).encode('ascii'))
         self.directory = consumer.safe(self.home / 'state/issues' / self.key)
+        self.primary_directory = self.directory
+
+    def require_active(self, value):
+        require(not self.historical, 'historical_mission_read_only')
+        require(value.get('mission_id') == self.mission_id, 'active_mission_changed')
+        require(not (self.primary_directory / 'resolution.json').exists(), 'mission_already_resolved')
+
+    def status_capability(self, state):
+        if self.historical:
+            value, fingerprint, approval_hash = historical_capability(self.home, self.runtime, state['capability_sha256'])
+        else:
+            value, fingerprint = capability(self.home, self.runtime)
+            approval_hash = document(self.home / 'policy.json')[0].get('mission_approval_sha256')
+        require(value.get('mission_id') == self.mission_id, 'mission_identity_changed')
+        if self.mission_id is not None or state.get('approval_sha256') is not None:
+            require(state.get('approval_sha256') == approval_hash, 'mission_approval_changed')
+        return value, fingerprint
 
     def status(self):
         """No admission, network, tests or provider calls."""
         path = self.directory / 'state.json'
         if not path.exists():
+            require(not self.historical, 'historical_mission_missing')
             return {'url': self.url, 'status': 'pending'}
         value, _ = document(path)
         require(value.get('url') == self.url and value.get('runtime') == self.runtime,
                 'run_identity_changed')
+        if self.historical or self.mission_id is not None:
+            _, historical_hash = self.status_capability(value)
+            require(historical_hash == value.get('capability_sha256'), 'delivery_approval_changed')
         if value['status'] in ('SCOPED_VERIFIED', 'READY_FOR_INTEGRATION'):
             candidate = value['candidate_sha256']
             require(value['review']['verdict'] == 'accept'
                     and value['review']['candidate_sha256'] == candidate
                     and value['verification']['candidate_sha256'] == candidate
                     and value['security']['scan'] == 'pass', 'delivery_evidence_changed')
-            approved, capability_hash = capability(self.home, self.runtime)
+            approved, capability_hash = self.status_capability(value)
             require(capability_hash == value['capability_sha256'], 'delivery_approval_changed')
             check_profile(approved)
             with configuration(self.home, approved):
-                if 'local_requirement' in approved:
+                if 'local_requirement' in approved and not self.historical:
                     github.fetch_issue(self.url)
-                receipt = lite.resume(value['provenance_run'])
+                if self.historical:
+                    roots, _ = document(approved['registries']['roots']['path'])
+                    original_root = Path(roots[value['admission']['repository']])
+                    baseline = repository_files(original_root, approved['baseline'])
+                    require(digest(consumer.encode({p: digest(b) for p, b in baseline.items()}))
+                            == approved['baseline_inventory_sha256'], 'repository_inventory_changed')
+                    from lite_profiles import snapshot
+                    with TemporaryDirectory(prefix='windknot-history-') as temporary:
+                        original = Path(temporary) / 'baseline'
+                        snapshot(original, baseline)
+                        receipt = lite.resume(value['provenance_run'], historical_root=original)
+                else:
+                    receipt = lite.resume(value['provenance_run'])
                 require(receipt['candidate_sha256'] == candidate
                         and receipt['execution'] == 'executable_pass', 'delivery_focused_evidence_changed')
             with configuration(self.home, approved):
@@ -196,20 +285,34 @@ class IssueRun:
                 require(digest(git(root, 'show', value['commit'] + ':' + name)) == expected,
                         'delivery_inventory_changed')
             if approved['verification']['kind'] == 'python314-unittest-scoped' and value['status'] == 'READY_FOR_INTEGRATION':
-                integration, fingerprint = document(self.directory / 'integration.json')
+                attempt = value.get('integration_attempt')
+                require(attempt is None or isinstance(attempt, str) and re.fullmatch(r'[a-f0-9]{32}', attempt),
+                        'integration_evidence_changed')
+                location = self.directory / 'integration-attempts' / attempt if attempt else self.directory
+                integration, fingerprint = document(location / 'integration.json')
                 require(fingerprint == value.get('integration_sha256')
                         and integration.get('status') == 'pass'
                         and integration.get('commit') == value['commit']
                         and integration.get('tree') == value['expected_tree']
                         and integration.get('capability_sha256') == capability_hash
                         and integration.get('configuration_sha256') == digest(consumer.encode(approved['verification']))
-                        and digest((self.directory / 'integration.stdout').read_bytes()) == integration.get('stdout_sha256')
-                        and digest((self.directory / 'integration.stderr').read_bytes()) == integration.get('stderr_sha256'),
+                        and digest((location / 'integration.stdout').read_bytes()) == integration.get('stdout_sha256')
+                        and digest((location / 'integration.stderr').read_bytes()) == integration.get('stderr_sha256'),
                         'integration_evidence_changed')
+                if attempt:
+                    require(value.get('integration_history_sha256') == digest(encode(integration_history(self))),
+                            'integration_evidence_changed')
+        if self.historical and self.mission_id is None and value.get('approval_sha256') is None:
+            return {**value, 'approval_integrity': 'legacy_receipt_unverified'}
         return value
 
     def start(self):
+        with lock(consumer.safe(self.home / 'state/consumer.lock'), 'consumer_busy'):
+            return self._start_locked()
+
+    def _start_locked(self):
         value, fingerprint = capability(self.home, self.runtime)
+        self.require_active(value)
         with configuration(self.home, value):
             admission = admitted(self.url, value)
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -223,8 +326,163 @@ class IssueRun:
                 state = {'url': self.url, 'status': 'approved', 'runtime': self.runtime,
                          'admission': admission, 'capability_sha256': fingerprint,
                          'cloud_calls': 0, 'local_calls': 0}
+                if self.mission_id is not None:
+                    state['approval_sha256'] = document(self.home / 'policy.json')[0]['mission_approval_sha256']
                 atomic_json(self.directory / 'state.json', state)
                 return state
+
+
+def active_issue(home, value):
+    registry, _ = document(value['registries']['github']['path'])
+    entries = [(identity, number) for identity, entry in registry['repositories'].items()
+               for number in entry['issues']]
+    require(len(entries) == 1 and entries[0][1].isdigit(), 'active_issue_ambiguous')
+    return github.canonical_issue_url(entries[0][0], int(entries[0][1]))
+
+
+def state_fingerprint(run):
+    path = run.directory / 'state.json'
+    return document(path)[1] if path.exists() else None
+
+
+def unfinished_integrations(run):
+    directory = run.directory / 'integration-attempts'
+    if not directory.exists():
+        return []
+    unfinished = []
+    for attempt in directory.iterdir():
+        if attempt.name.startswith('.reserve-') and attempt.is_dir() and not link(attempt):
+            continue  # An unpublished reservation never dispatched candidate code.
+        require(attempt.is_dir() and re.fullmatch(r'[a-f0-9]{32}', attempt.name)
+                and (attempt / 'started.json').is_file(), 'integration_attempt_changed')
+        if not (attempt / 'finished.json').is_file() and not (attempt / 'reconciled.json').is_file():
+            unfinished.append(attempt.name)
+    return sorted(unfinished)
+
+
+def integration_history(run):
+    directory = consumer.safe(run.directory / 'integration-attempts')
+    if not directory.exists():
+        return {}
+    result = {}
+    allowed = {'started.json', 'finished.json', 'reconciled.json', 'integration.json',
+               'integration.stdout', 'integration.stderr'}
+    for attempt in sorted(directory.iterdir()):
+        if attempt.name.startswith('.reserve-') and attempt.is_dir() and not link(attempt):
+            continue
+        require(attempt.is_dir() and not link(attempt) and re.fullmatch(r'[a-f0-9]{32}', attempt.name),
+                'integration_evidence_changed')
+        files = {}
+        for path in attempt.iterdir():
+            require(path.name in allowed and path.is_file() and not link(path), 'integration_evidence_changed')
+            files[path.name] = digest(path.read_bytes())
+        require('started.json' in files and ('finished.json' in files or 'reconciled.json' in files),
+                'integration_evidence_changed')
+        result[attempt.name] = files
+    return result
+
+
+def reconcile_integration(run, attempt_id, confirm):
+    """Require an explicit owner decision before retrying an unknown attempt."""
+    require(isinstance(attempt_id, str) and re.fullmatch(r'[a-f0-9]{32}', attempt_id),
+            'invalid_integration_attempt')
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(run.directory / 'state.lock', 'issue_busy'):
+        value, fingerprint = capability(run.home, run.runtime)
+        run.require_active(value)
+        reader = run
+        if run.continuation is not None:
+            reader = IssueRun(run.home, run.url, run.runtime, historical=True)
+            external_run(reader, run.continuation)
+        state = reader.status()
+        require(state['status'] == 'SCOPED_VERIFIED', 'scoped_candidate_required')
+        location = consumer.safe(run.directory / 'integration-attempts' / attempt_id)
+        started, started_hash = document(location / 'started.json')
+        require(started.get('attempt') == attempt_id and started.get('candidate_sha256') == state['candidate_sha256']
+                and started.get('commit') == state['commit'] and started.get('capability_sha256') == fingerprint
+                and not (location / 'reconciled.json').exists(),
+                'integration_attempt_changed')
+        def observed():
+            return {name: digest((location / name).read_bytes()) if (location / name).exists() else None
+                    for name in ('integration.stdout', 'integration.stderr', 'finished.json', 'integration.json')}
+        decision = {'schema': 1, 'attempt': attempt_id, 'started_sha256': started_hash,
+                    'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
+                    'outputs': observed(), 'resolution': 'owner_authorized_retry'}
+        print(json.dumps({'integration_reconciliation': decision, 'decision_sha256': digest(encode(decision))},
+                         indent=2), flush=True)
+        require(confirm(digest(encode(decision))), 'owner_approval_denied')
+        _, fresh = capability(run.home, run.runtime)
+        require(fresh == fingerprint and state_fingerprint(run) == decision['state_sha256']
+                and document(location / 'started.json')[1] == started_hash and observed() == decision['outputs']
+                and not (location / 'reconciled.json').exists(),
+                'integration_attempt_changed')
+        with (location / 'reconciled.json').open('xb') as stream:
+            stream.write(encode(decision) + b'\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        return decision
+
+
+def resolve_mission(run, resolution, confirm):
+    """Record an owner decision without altering the mission's evidence."""
+    require(resolution in ('accepted', 'abandoned'), 'invalid_mission_resolution')
+    run.directory.mkdir(parents=True, exist_ok=True)
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(run.directory / 'state.lock', 'issue_busy'):
+        value, fingerprint = capability(run.home, run.runtime)
+        run.require_active(value)
+        require(active_issue(run.home, value) == run.url, 'active_issue_changed')
+        continuations = run.primary_directory / 'continuations'
+        existing = sorted(p.name for p in continuations.iterdir() if p.is_dir() and (p / 'state.json').exists()) \
+            if continuations.exists() else []
+        require(not existing or existing == [run.continuation], 'continuation_requires_resolution')
+        reader = run
+        if run.continuation is not None:
+            reader = IssueRun(run.home, run.url, run.runtime, historical=True)
+            external_run(reader, run.continuation)
+        state = reader.status()
+        require(resolution != 'accepted' or state['status'] == 'READY_FOR_INTEGRATION',
+                'mission_not_ready_for_acceptance')
+        decision = {'schema': 1, 'url': run.url, 'mission_id': run.mission_id,
+                    'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
+                    'status': state['status'], 'resolution': resolution,
+                    'continuation': run.continuation,
+                    'unfinished_integration_attempts': unfinished_integrations(run)}
+        print(json.dumps({'mission_resolution': decision, 'decision_sha256': digest(encode(decision))},
+                         indent=2), flush=True)
+        require(confirm(digest(encode(decision))), 'owner_approval_denied')
+        fresh, current = capability(run.home, run.runtime)
+        require(current == fingerprint and fresh == value and state_fingerprint(run) == decision['state_sha256']
+                and reader.status() == state
+                and unfinished_integrations(run) == decision['unfinished_integration_attempts'],
+                'mission_resolution_changed')
+        path = run.primary_directory / 'resolution.json'
+        with path.open('xb') as stream:
+            stream.write(encode(decision) + b'\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        return decision
+
+
+def require_resolved(home, value, fingerprint):
+    url = active_issue(home, value)
+    run = IssueRun(home, url, value['runtime'], value.get('mission_id'), historical=True)
+    require((run.directory / 'resolution.json').is_file(), 'active_mission_unresolved')
+    record, _ = document(run.directory / 'resolution.json')
+    continuation = record.get('continuation')
+    if continuation is not None:
+        require(run.mission_id is None, 'external_continuation_legacy_only')
+        external_run(run, continuation)
+    state = run.status() if (run.directory / 'state.json').exists() else {'status': 'pending'}
+    require(record == {'schema': 1, 'url': url, 'mission_id': value.get('mission_id'),
+                       'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
+                       'status': state['status'], 'resolution': record.get('resolution'),
+                       'continuation': continuation,
+                       'unfinished_integration_attempts': unfinished_integrations(run)}
+            and record.get('resolution') in ('accepted', 'abandoned')
+            and (record['resolution'] != 'accepted' or state['status'] == 'READY_FOR_INTEGRATION')
+            and (state['status'] != 'running' or record['resolution'] == 'abandoned'),
+            'active_mission_unresolved')
 
 
 
@@ -802,7 +1060,7 @@ def check_delivery_review(run, state):
     require(state['review']['candidate_sha256'] == state['candidate_sha256']
             and state['review']['verdict'] == 'accept', 'delivery_review_changed')
     if state.get('cloud_request_sha256'):
-        approved, fingerprint = capability(run.home, run.runtime)
+        approved, fingerprint = run.status_capability(state)
         require(fingerprint == state['capability_sha256'] and approved['review'].get('kind') == 'cloud',
                 'cloud_review_not_approved')
         check_cloud_review(run, state)
@@ -822,7 +1080,7 @@ def check_delivery_review(run, state):
                     'model_identifier': proposal['review']['model_identifier']}, 'external_approval_changed')
         identity, source = Store(run.home).load('candidate', proposal['delivery_runtime']['commit'],
                                                 proposal['delivery_runtime'])
-        require(Path(__file__).resolve() == (source / 'scripts/windknot_verification.py').resolve(),
+        require(run.historical or Path(__file__).resolve() == (source / 'scripts/windknot_verification.py').resolve(),
                 'external_runtime_changed')
         report = Path(proposal['review']['path'])
         require(report.is_absolute() and not any(link(p) for p in (report, *report.parents))
@@ -1021,6 +1279,7 @@ def submit_cloud_review(run, report_path):
     with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
             lock(run.directory / 'state.lock', 'issue_busy'):
         value, fingerprint = capability(run.home, run.runtime)
+        run.require_active(value)
         check_profile(value)
         require(value['review'].get('kind') == 'cloud', 'cloud_review_not_approved')
         with configuration(run.home, value):
@@ -1057,10 +1316,17 @@ def submit_cloud_review(run, report_path):
 
 def external_proposal(run, delivery_commit, report_path):
     """Prepare a non-authorizing continuation from retained evidence only."""
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'):
+        return _external_proposal_locked(run, delivery_commit, report_path)
+
+
+def _external_proposal_locked(run, delivery_commit, report_path):
+    require(run.mission_id is None, 'external_continuation_legacy_only')
     identity, source = Store(run.home).load('candidate', delivery_commit)
     require(Path(__file__).resolve() == (source / 'scripts/windknot_verification.py').resolve(),
             'external_runtime_changed')
     value, capability_hash = capability(run.home, run.runtime)
+    run.require_active(value)
     check_profile(value)
     state, state_hash = document(run.directory / 'state.json')
     require(state.get('status') == 'BLOCKED' and state.get('reason') == 'review_adjudication_required'
@@ -1137,6 +1403,7 @@ def external_proposal(run, delivery_commit, report_path):
 def external_run(run, proposal_hash):
     require(re.fullmatch(r'[a-f0-9]{64}', proposal_hash), 'external_proposal_invalid')
     run.directory = consumer.safe(run.directory / 'continuations' / proposal_hash)
+    run.continuation = proposal_hash
     return run
 
 
@@ -1146,7 +1413,12 @@ def external_approve(run, proposal, confirm):
     print(json.dumps({'status': 'proposal_only', 'proposal_sha256': fingerprint,
                       'proposal': proposal}, indent=2), flush=True)
     require(confirm(fingerprint), 'owner_approval_denied')
-    fresh = external_proposal(run, proposal['delivery_runtime']['commit'], Path(proposal['review']['path']))
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'):
+        return _external_approve_locked(run, proposal, fingerprint)
+
+
+def _external_approve_locked(run, proposal, fingerprint):
+    fresh = _external_proposal_locked(run, proposal['delivery_runtime']['commit'], Path(proposal['review']['path']))
     require(fresh == proposal, 'external_proposal_changed')
     external_run(run, fingerprint)
     run.directory.mkdir(parents=True, exist_ok=False)
@@ -1161,6 +1433,7 @@ def external_approve(run, proposal, confirm):
 
 
 def external_resume(run, fingerprint):
+    require(run.mission_id is None, 'external_continuation_legacy_only')
     original = IssueRun(run.home, run.url, run.runtime)
     external_run(run, fingerprint)
     proposal, actual = document(run.directory / 'proposal.json')
@@ -1168,6 +1441,7 @@ def external_resume(run, fingerprint):
     with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
             lock(run.directory / 'state.lock', 'issue_busy'):
         value, capability_hash = capability(run.home, run.runtime)
+        original.require_active(value)
         with configuration(run.home, value):
             state = run.status()
             if state['status'] == 'commit_prepared':
@@ -1178,7 +1452,7 @@ def external_resume(run, fingerprint):
                 return state
             if state['status'] != 'pending':
                 return state
-            fresh = external_proposal(original, proposal['delivery_runtime']['commit'],
+            fresh = _external_proposal_locked(original, proposal['delivery_runtime']['commit'],
                                       Path(proposal['review']['path']))
             require(fresh == proposal, 'external_proposal_changed')
             state = {'url': run.url, 'runtime': run.runtime, 'admission': proposal['admission'],
@@ -1259,15 +1533,118 @@ def integration_environment(value, inherited):
 
 def trusted_integration(run):
     """Run candidate tests with operator authority; this is not a sandbox."""
-    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy') as consumer_lock, \
             lock(run.directory / 'state.lock', 'issue_busy'):
+        value, fingerprint = capability(run.home, run.runtime)
+        run.require_active(value)
         state = run.status()
         require(state['status'] == 'SCOPED_VERIFIED', 'scoped_candidate_required')
-        value, fingerprint = capability(run.home, run.runtime)
         profile = check_profile(value)
         require(profile['kind'] == 'python314-unittest-scoped', 'scoped_profile_required')
         require(sys.version_info[:2] == (3, 14), 'trusted_python314_required')
         source = Path(state['worktree'])
+        attempts = consumer.safe(run.directory / 'integration-attempts')
+        attempts.mkdir(parents=True, exist_ok=True)
+        completed = []
+        for previous in attempts.iterdir():
+            if previous.name.startswith('.reserve-') and previous.is_dir() and not link(previous):
+                continue
+            require(previous.is_dir() and re.fullmatch(r'[a-f0-9]{32}', previous.name)
+                    and (previous / 'started.json').is_file()
+                    and ((previous / 'finished.json').is_file() or (previous / 'reconciled.json').is_file()),
+                    'integration_interrupted_requires_resolution')
+            started, started_hash = document(previous / 'started.json')
+            require(started.get('attempt') == previous.name and started.get('candidate_sha256') == state['candidate_sha256']
+                    and started.get('commit') == state['commit'] and started.get('capability_sha256') == fingerprint,
+                    'integration_attempt_changed')
+            if (previous / 'reconciled.json').exists():
+                reconciled, _ = document(previous / 'reconciled.json')
+                outputs = {name: digest((previous / name).read_bytes()) if (previous / name).exists() else None
+                           for name in ('integration.stdout', 'integration.stderr', 'finished.json', 'integration.json')}
+                if set(reconciled.get('outputs', {})) == {'integration.stdout', 'integration.stderr'}:
+                    outputs = {key: outputs[key] for key in reconciled['outputs']}
+                require(reconciled == {'schema': 1, 'attempt': previous.name, 'started_sha256': started_hash,
+                        'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
+                        'outputs': outputs, 'resolution': 'owner_authorized_retry'}, 'integration_attempt_changed')
+            else:
+                try:
+                    finished, _ = document(previous / 'finished.json')
+                    require(isinstance(finished, dict)
+                            and set(started) == {'schema', 'attempt', 'candidate_sha256', 'commit',
+                                'capability_sha256', 'tree', 'state_sha256', 'time'}
+                            and type(started['schema']) is int and started['schema'] == 1
+                            and isinstance(started['time'], str) and bool(started['time'])
+                            and started['tree'] == state['expected_tree']
+                            and started['state_sha256'] == state_fingerprint(run)
+                            and type(finished.get('exit_code')) is int
+                            and finished.get('started_sha256') == started_hash,
+                            'integration_completion_invalid')
+                    stdout, stderr = previous / 'integration.stdout', previous / 'integration.stderr'
+                    require(not link(stdout) and not link(stderr)
+                            and digest(stdout.read_bytes()) == finished.get('stdout_sha256')
+                            and digest(stderr.read_bytes()) == finished.get('stderr_sha256'),
+                            'integration_completion_invalid')
+                    if finished.get('status') == 'failed':
+                        require(set(finished) == {'status', 'exit_code', 'started_sha256',
+                                    'stdout_sha256', 'stderr_sha256'}
+                                and finished['exit_code'] != 0
+                                and {p.name for p in previous.iterdir()} == {
+                                    'started.json', 'finished.json', 'integration.stdout', 'integration.stderr'},
+                                'integration_completion_invalid')
+                    else:
+                        require(finished.get('status') == 'pass' and finished['exit_code'] == 0
+                                and set(finished) == {'status', 'exit_code', 'started_sha256',
+                                    'integration_sha256', 'stdout_sha256', 'stderr_sha256'}
+                                and {p.name for p in previous.iterdir()} == {
+                                    'started.json', 'finished.json', 'integration.stdout', 'integration.stderr',
+                                    'integration.json'},
+                                'integration_completion_invalid')
+                except (ValueError, OSError, KeyError, TypeError):
+                    raise ValueError('integration_completion_invalid') from None
+                if finished['status'] == 'pass':
+                    completed.append((previous, started, finished))
+        if completed:
+            require(len(completed) == 1, 'integration_interrupted_requires_resolution')
+            previous, started, finished = completed[0]
+            try:
+                evidence, evidence_hash = document(previous / 'integration.json')
+                require(started.get('state_sha256') == state_fingerprint(run)
+                        and started.get('tree') == state['expected_tree']
+                        and finished == {'status': 'pass', 'exit_code': 0,
+                                         'started_sha256': document(previous / 'started.json')[1],
+                                         'integration_sha256': evidence_hash,
+                                         'stdout_sha256': evidence['stdout_sha256'],
+                                         'stderr_sha256': evidence['stderr_sha256']}
+                        and evidence == {'status': 'pass', 'commit': state['commit'],
+                            'tree': state['expected_tree'], 'capability_sha256': fingerprint,
+                            'configuration_sha256': digest(consumer.encode(profile)),
+                            'driver_sha256': digest(TRUSTED_INTEGRATION_DRIVER.encode()),
+                            'python': sys.version, 'tests': len(profile['test_ids']),
+                            'allowed_skips': profile['allowed_skips'],
+                            'authority': 'trusted local operator; host Docker daemon accessible',
+                            'stdout_sha256': finished['stdout_sha256'],
+                            'stderr_sha256': finished['stderr_sha256']},
+                        'integration_interrupted_requires_resolution')
+                history_hash = digest(encode(integration_history(run)))
+            except (ValueError, OSError, KeyError, TypeError):
+                raise ValueError('integration_interrupted_requires_resolution') from None
+            state.update(status='READY_FOR_INTEGRATION', stage='integration_qualified',
+                         integration_attempt=previous.name, integration_history_sha256=history_hash,
+                         integration_sha256=evidence_hash)
+            atomic_json(run.directory / 'state.json', state)
+            delivery_report(run, state)
+            return state
+        attempt_id = uuid4().hex
+        attempt = attempts / attempt_id
+        with TemporaryDirectory(prefix='.reserve-', dir=attempts) as temporary:
+            staging = Path(temporary) / 'attempt'
+            staging.mkdir(mode=0o700)
+            atomic_json(staging / 'started.json', {'schema': 1, 'attempt': attempt_id,
+                        'candidate_sha256': state['candidate_sha256'], 'commit': state['commit'],
+                        'capability_sha256': fingerprint, 'tree': state['expected_tree'],
+                        'state_sha256': state_fingerprint(run),
+                        'time': datetime.now(timezone.utc).isoformat()})
+            staging.rename(attempt)
         with TemporaryDirectory(prefix='windknot-integration-') as tmp:
             base = Path(tmp)
             checkout = base / 'candidate'
@@ -1286,11 +1663,19 @@ def trusted_integration(run):
             environment['WINDKNOT_DOCKER_SLICE'] = '1'
             environment.pop('WINDKNOT_LIVE_OPENCODE', None)
             environment.pop('WINDKNOT_SLICE_EVIDENCE', None)
-            result = subprocess.run([sys.executable, '-I', '-B', '-c', TRUSTED_INTEGRATION_DRIVER, str(config)],
-                                    cwd=checkout, env=environment, capture_output=True, timeout=3600)
-            # Preserve failed output too, without granting readiness.
-            (run.directory / 'integration.stdout').write_bytes(result.stdout)
-            (run.directory / 'integration.stderr').write_bytes(result.stderr)
+            # Stream directly to the reserved attempt so interrupted output survives.
+            with (attempt / 'integration.stdout').open('xb') as stdout, \
+                    (attempt / 'integration.stderr').open('xb') as stderr:
+                require(os.name == 'posix', 'trusted_integration_host_unsupported')
+                result = subprocess.run([sys.executable, '-I', '-B', '-c', TRUSTED_INTEGRATION_DRIVER, str(config)],
+                                        cwd=checkout, env=environment, stdout=stdout, stderr=stderr,
+                                        pass_fds=(consumer_lock.fileno(),), timeout=3600)
+            output = (attempt / 'integration.stdout').read_bytes()
+            errors = (attempt / 'integration.stderr').read_bytes()
+            if result.returncode != 0:
+                atomic_json(attempt / 'finished.json', {'status': 'failed', 'exit_code': result.returncode,
+                            'started_sha256': document(attempt / 'started.json')[1],
+                            'stdout_sha256': digest(output), 'stderr_sha256': digest(errors)})
             require(result.returncode == 0, 'trusted_integration_failed')
             require(git(checkout, 'rev-parse', 'HEAD').decode().strip() == state['commit']
                     and git(checkout, 'rev-parse', 'HEAD^{tree}').decode().strip() == state['expected_tree']
@@ -1303,10 +1688,16 @@ def trusted_integration(run):
                         'python': sys.version, 'tests': len(profile['test_ids']),
                         'allowed_skips': profile['allowed_skips'],
                         'authority': 'trusted local operator; host Docker daemon accessible',
-                        'stdout_sha256': digest(result.stdout), 'stderr_sha256': digest(result.stderr)}
-            atomic_json(run.directory / 'integration.json', evidence)
+                        'stdout_sha256': digest(output), 'stderr_sha256': digest(errors)}
+            atomic_json(attempt / 'integration.json', evidence)
+            atomic_json(attempt / 'finished.json', {'status': 'pass', 'exit_code': 0,
+                        'started_sha256': document(attempt / 'started.json')[1],
+                        'integration_sha256': document(attempt / 'integration.json')[1],
+                        'stdout_sha256': digest(output), 'stderr_sha256': digest(errors)})
             state.update(status='READY_FOR_INTEGRATION', stage='integration_qualified',
-                         integration_sha256=digest((run.directory / 'integration.json').read_bytes()))
+                         integration_attempt=attempt_id,
+                         integration_history_sha256=digest(encode(integration_history(run))),
+                         integration_sha256=digest((attempt / 'integration.json').read_bytes()))
             atomic_json(run.directory / 'state.json', state)
             delivery_report(run, state)
             return state
@@ -1342,15 +1733,20 @@ def python314_inventory_preflight(run, value, admission):
 
 
 def progress_issue(run, implementation_client=None, reviewer_client=None):
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'):
+        return _progress_issue_locked(run, implementation_client, reviewer_client)
+
+
+def _progress_issue_locked(run, implementation_client=None, reviewer_client=None):
     """Finite deterministic issue driver. Dependency injection is used only by tests."""
     value, fingerprint = capability(run.home, run.runtime)
+    run.require_active(value)
     with configuration(run.home, value):
         admission = admitted(run.url, value)
         check_profile(value)  # No model dispatch when a required verifier is unavailable.
         preflight(value)
         run.directory.mkdir(parents=True, exist_ok=True)
-        with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
-                lock(run.directory / 'state.lock', 'issue_busy'):
+        with lock(run.directory / 'state.lock', 'issue_busy'):
             if value['verification']['kind'] in ('python314-unittest-nested',
                                                   'python314-unittest-nested-linux-windows-skips'):
                 python314_inventory_preflight(run, value, admission)
@@ -1378,6 +1774,8 @@ def progress_issue(run, implementation_client=None, reviewer_client=None):
                      'admission': admission, 'capability_sha256': fingerprint,
                      'cloud_calls': 0, 'review_calls': 0, 'review_usage': [],
                      'dispatch_mode': 'scripted' if implementation_client is not None else 'local'}
+            if run.mission_id is not None:
+                state['approval_sha256'] = document(run.home / 'policy.json')[0]['mission_approval_sha256']
             atomic_json(run.directory / 'state.json', state)
             try:
                 _, task = github.resolve(run.url)
@@ -1696,7 +2094,8 @@ def enrollment_proposal(root, url, runtime, scope=None, local_path=None, python3
 
 
 def capability_proposal(discovery, home, expected_tests, qualification_path,
-                        docker_path, gitleaks_path, author_name, author_email, cloud_review=False):
+                        docker_path, gitleaks_path, author_name, author_email, cloud_review=False,
+                        mission_id=None):
     """Assemble exact proposed bytes without writing or approving them."""
     require(discovery.get('status') == 'proposal_only' and discovery.get('authority') == 'none'
             and isinstance(discovery.get('proposed_scope'), dict), 'validated_scope_required')
@@ -1737,6 +2136,10 @@ def capability_proposal(discovery, home, expected_tests, qualification_path,
             'tools': tools, 'author': {'name': author_name, 'email': author_email}}
     if cloud_review:
         seed['review_profile'] = review_profile
+    if mission_id is not None:
+        require(isinstance(mission_id, str) and re.fullmatch(r'[a-f0-9]{32}', mission_id),
+                'invalid_mission_identity')
+        seed['mission_id'] = mission_id
     proposal_id = digest(encode(seed))
     directory = home / 'state' / 'enrollments' / proposal_id
     registries = {name: {'path': str(directory / (name + '.json')),
@@ -1748,6 +2151,8 @@ def capability_proposal(discovery, home, expected_tests, qualification_path,
         'verification': {**discovery['verification'], 'expected_tests': expected_tests},
         'tools': tools, 'review': review_profile,
         'author': seed['author'], 'allow_local_commit': True}
+    if mission_id is not None:
+        capability_value['mission_id'] = mission_id
     if 'local_requirement' in discovery:
         capability_value['local_requirement'] = discovery['local_requirement']
     check_profile(capability_value)
@@ -1763,7 +2168,8 @@ def approve_enrollment(home, candidate, initial_discovery, initial_proposal, ref
     print(json.dumps({'discovery': initial_discovery, 'proposal': initial_proposal,
                       'proposal_sha256': proposal_hash}, indent=2, allow_nan=False), flush=True)
     require(confirm(initial_proposal['capability_sha256']), 'owner_approval_denied')
-    with lock(home / 'state.lock', 'runtime_state_busy_retry'):
+    with lock(consumer.safe(home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(home / 'state.lock', 'runtime_state_busy_retry'):
         identity, _ = Store(home).load('candidate', candidate)
         require(identity['source_sha256'] == initial_proposal['capability']['runtime'],
                 'runtime_snapshot_identity_changed')
@@ -1771,41 +2177,89 @@ def approve_enrollment(home, candidate, initial_discovery, initial_proposal, ref
         require(discovery == initial_discovery and proposal == initial_proposal,
                 'enrollment_proposal_changed')
         Store(home).load('candidate', candidate, identity)
-        owner, owner_hash = document(home / 'policy.json')
-        current, current_hash = document(home / 'consumer.json')
-        require(isinstance(owner, dict) and isinstance(current, dict)
-                and current == {} and owner.get('consumer_sha256') == current_hash,
-                'existing_consumer_approval_preserved')
         directory = home / 'state' / 'enrollments' / proposal['proposal_id']
         consumer.safe(directory.parent).mkdir(parents=True, exist_ok=True)
-        directory.mkdir(mode=0o700)  # Never replace a previous proposal or receipt.
+        mission_id = proposal['capability'].get('mission_id')
+        if mission_id is not None:
+            for existing in directory.parent.iterdir():
+                if not existing.is_dir() or not re.fullmatch(r'[a-f0-9]{64}', existing.name):
+                    continue
+                approval_path = existing / 'approval.json'
+                require(approval_path.is_file(), 'enrollment_incomplete_requires_reconciliation')
+                approval, _ = document(approval_path)
+                require(isinstance(approval.get('capability'), dict), 'historical_approval_changed')
+                if approval['capability'].get('mission_id') == mission_id:
+                    require(existing == directory, 'mission_identity_already_used')
+        owner, owner_hash = document(home / 'policy.json')
+        current, current_hash = document(home / 'consumer.json')
+        require(isinstance(owner, dict) and isinstance(current, dict), 'existing_consumer_approval_preserved')
+        if not directory.exists():
+            require(owner.get('consumer_sha256') == current_hash, 'existing_consumer_approval_preserved')
+            if current:
+                require(proposal['capability'].get('mission_id') is not None
+                        and current.get('mission_id') != proposal['capability']['mission_id'],
+                        'existing_consumer_approval_preserved')
+                validate_capability(current, current['runtime'])
+                require_resolved(home, current, current_hash)
+            import pwd  # Linux-only owner approval; other workflows remain cross-platform.
+            uid = os.getuid()
+            require(uid == os.geteuid(), 'operator_identity_mismatch')
+            receipt = {'schema': 1, 'proposal_sha256': proposal_hash, 'proposal_id': proposal['proposal_id'],
+                       'capability_sha256': proposal['capability_sha256'],
+                       'operator': {'uid': uid, 'name': pwd.getpwuid(uid).pw_name},
+                       'time': datetime.now(timezone.utc).isoformat(),
+                       'previous_policy_sha256': owner_hash, 'capability': proposal['capability']}
+            with TemporaryDirectory(prefix='.enrollment-', dir=directory.parent) as temporary:
+                staging = Path(temporary) / 'bundle'
+                staging.mkdir(mode=0o700)
+                for name, data in proposal['documents'].items():
+                    atomic_json(staging / (name + '.json'), data)
+                    require(digest((staging / (name + '.json')).read_bytes())
+                            == proposal['capability']['registries'][name]['sha256'], 'consumer_registry_changed')
+                atomic_json(staging / 'proposal.json', proposal)
+                atomic_json(staging / 'discovery.json', discovery)
+                atomic_json(staging / 'approval.json', receipt)
+                (staging / 'previous-policy.json').write_bytes((home / 'policy.json').read_bytes())
+                (staging / 'previous-consumer.json').write_bytes((home / 'consumer.json').read_bytes())
+                require(digest((staging / 'previous-policy.json').read_bytes()) == owner_hash
+                        and digest((staging / 'previous-consumer.json').read_bytes()) == current_hash,
+                        'owner_policy_changed')
+                staging.rename(directory)
+        else:
+            require(proposal['capability'].get('mission_id') is not None,
+                    'existing_consumer_approval_preserved')
+            stored, _ = document(directory / 'proposal.json')
+            old_discovery, _ = document(directory / 'discovery.json')
+            receipt, _ = document(directory / 'approval.json')
+            require(stored == proposal and old_discovery == discovery
+                    and receipt.get('proposal_sha256') == proposal_hash
+                    and receipt.get('capability') == proposal['capability']
+                    and receipt.get('capability_sha256') == proposal['capability_sha256'],
+                    'enrollment_recovery_changed')
+        previous, previous_hash = document(directory / 'previous-policy.json')
+        old, old_hash = document(directory / 'previous-consumer.json')
+        require(isinstance(previous, dict) and isinstance(old, dict)
+                and previous.get('consumer_sha256') == old_hash
+                and receipt.get('previous_policy_sha256') == previous_hash,
+                'enrollment_recovery_changed')
         for name, data in proposal['documents'].items():
-            path = directory / (name + '.json')
-            atomic_json(path, data)
-            require(digest(path.read_bytes()) == proposal['capability']['registries'][name]['sha256'],
+            stored, stored_hash = document(directory / (name + '.json'))
+            require(stored == data and stored_hash == proposal['capability']['registries'][name]['sha256'],
                     'consumer_registry_changed')
-        import pwd  # Linux-only owner approval; other workflows remain cross-platform.
-        uid = os.getuid()
-        require(uid == os.geteuid(), 'operator_identity_mismatch')
-        operator = {'uid': uid, 'name': pwd.getpwuid(uid).pw_name}
-        receipt = {'schema': 1, 'proposal_sha256': proposal_hash, 'proposal_id': proposal['proposal_id'],
-                   'capability_sha256': proposal['capability_sha256'], 'operator': operator,
-                   'time': datetime.now(timezone.utc).isoformat(),
-                   'previous_policy_sha256': owner_hash, 'capability': proposal['capability']}
-        atomic_json(directory / 'proposal.json', proposal)
-        atomic_json(directory / 'discovery.json', discovery)
-        atomic_json(directory / 'approval.json', receipt)
-        # Preserve the exact previous policy before changing the authorization pin.
-        previous = (home / 'policy.json').read_bytes()
-        require(digest(previous) == owner_hash, 'owner_policy_changed')
-        with (directory / 'previous-policy.json').open('xb') as stream:
-            stream.write(previous)
-            stream.flush()
-            os.fsync(stream.fileno())
-        atomic_json(home / 'consumer.json', proposal['capability'])
-        require(digest((home / 'consumer.json').read_bytes()) == proposal['capability_sha256'],
-                'consumer_capability_changed')
-        atomic_json(home / 'policy.json', {**owner, 'consumer_sha256': proposal['capability_sha256']})
+        expected_policy = {**previous, 'consumer_sha256': proposal['capability_sha256']}
+        if proposal['capability'].get('mission_id') is not None:
+            expected_policy['mission_approval_sha256'] = document(directory / 'approval.json')[1]
+        require((owner == previous and current_hash in (old_hash, proposal['capability_sha256']))
+                or (owner == expected_policy and current_hash == proposal['capability_sha256']),
+                'enrollment_recovery_changed')
+        if old:
+            require_resolved(home, old, old_hash)
+        if current_hash == old_hash:
+            atomic_json(home / 'consumer.json', proposal['capability'])
+            require(digest((home / 'consumer.json').read_bytes()) == proposal['capability_sha256'],
+                    'consumer_capability_changed')
+        if owner == previous:
+            atomic_json(home / 'policy.json', expected_policy)
         return receipt
 
 
@@ -1846,7 +2300,7 @@ def proposed_scope(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('operation', choices=('run', 'run-status', 'resume', 'integrate', 'review-submit', 'diagnose', 'enroll-propose', 'enroll-approve',
+    parser.add_argument('operation', choices=('run', 'run-status', 'resume', 'integrate', 'review-submit', 'resolve', 'reconcile-integration', 'diagnose', 'enroll-propose', 'enroll-approve',
                                               'external-propose', 'external-approve', 'external-resume', 'external-status', 'external-integrate'))
     parser.add_argument('url', nargs='?')
     parser.add_argument('--home', type=Path, required=True)
@@ -1854,6 +2308,10 @@ def main():
     parser.add_argument('--repository-root', type=Path)
     parser.add_argument('--local-requirement', type=Path)
     parser.add_argument('--scope-file', type=Path)
+    parser.add_argument('--mission-id')
+    parser.add_argument('--resolution', choices=('accepted', 'abandoned'))
+    parser.add_argument('--attempt-id')
+    parser.add_argument('--continuation-sha256')
     parser.add_argument('--runtime-dependency', action='append', default=[])
     parser.add_argument('--python314-inventory', type=Path)
     parser.add_argument('--allow-linux-windows-test-skips', action='store_true')
@@ -1894,8 +2352,9 @@ def main():
                         args.gitleaks, args.author_name, args.author_email)) and
                         (args.cloud_review != (args.review_qualification is not None)),
                         'capability_inputs_missing')
+                require(args.mission_id is not None, 'mission_identity_required')
                 proposal = capability_proposal(discovery, args.home, *capability_inputs,
-                                               cloud_review=args.cloud_review)
+                                               cloud_review=args.cloud_review, mission_id=args.mission_id)
                 if args.operation == 'enroll-approve':
                     require(args.candidate is not None, 'candidate_required')
                     def refresh():
@@ -1905,7 +2364,7 @@ def main():
                                                     args.local_requirement, refreshed_inventory,
                                                     args.allow_linux_windows_test_skips, args.scoped_verification)
                         return fresh, capability_proposal(fresh, args.home, *capability_inputs,
-                                                          cloud_review=args.cloud_review)
+                                                          cloud_review=args.cloud_review, mission_id=args.mission_id)
                     receipt = approve_enrollment(args.home, args.candidate, discovery, proposal,
                                                  refresh, interactive_confirmation)
                     print(json.dumps({'status': 'approved', 'proposal_id': receipt['proposal_id'],
@@ -1918,7 +2377,36 @@ def main():
             return 0
         if not args.url:
             raise ValueError('issue_url_required')
-        run = IssueRun(args.home, args.url, args.runtime)
+        require(args.operation == 'run-status' or args.mission_id is None, 'historical_mission_read_only')
+        active, _ = document(args.home / 'consumer.json') if (args.home / 'consumer.json').exists() else ({}, None)
+        historical = args.operation == 'run-status' and args.mission_id is not None
+        selected = (None if args.mission_id == 'legacy' else args.mission_id) if historical else active.get('mission_id')
+        if historical:
+            # The currently approved coordinator inspects the original runtime's
+            # receipts; never execute a historical, merely installed snapshot.
+            capability(args.home, args.runtime)
+            identity_probe = IssueRun(args.home, args.url, args.runtime, selected)
+            original, _ = document(identity_probe.directory / 'state.json')
+            run = IssueRun(args.home, args.url, original['runtime'], selected, historical=True)
+        else:
+            # Owner-driven reconciliation can resolve an older active capability
+            # using this coordinator without executing its retired source.
+            mission_runtime = active.get('runtime', args.runtime) if args.operation in (
+                'resolve', 'reconcile-integration') else args.runtime
+            run = IssueRun(args.home, args.url, mission_runtime, selected)
+        if args.continuation_sha256 is not None:
+            require((args.operation in ('resolve', 'reconcile-integration') or historical)
+                    and run.mission_id is None,
+                    'external_continuation_legacy_only')
+            external_run(run, args.continuation_sha256)
+        if args.operation == 'resolve':
+            result = resolve_mission(run, args.resolution, interactive_confirmation)
+            print(json.dumps({'status': 'resolved', 'resolution': result['resolution']}))
+            return 0
+        if args.operation == 'reconcile-integration':
+            result = reconcile_integration(run, args.attempt_id, interactive_confirmation)
+            print(json.dumps({'status': 'reconciled', 'attempt': result['attempt']}))
+            return 0
         if args.operation in ('external-propose', 'external-approve'):
             require(args.delivery_commit is not None and args.review_report is not None,
                     'external_inputs_missing')

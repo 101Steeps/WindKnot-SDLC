@@ -455,15 +455,24 @@ def main():
     choice = doctor.add_mutually_exclusive_group()
     choice.add_argument('--candidate', metavar='COMMIT')
     choice.add_argument('--dev', metavar='COMMIT')
-    for command in ('run', 'resume', 'run-status', 'integrate', 'review-submit'):
+    for command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration'):
         operation = commands.add_parser(command)
         operation.add_argument('issue_url')
         operation.add_argument('--candidate', metavar='COMMIT')
         operation.add_argument('--install-root', type=Path)
+        if command == 'run-status':
+            operation.add_argument('--mission-id')
+            operation.add_argument('--continuation-sha256')
         if command == 'integrate':
             operation.add_argument('--execute-trusted-integration', action='store_true')
         if command == 'review-submit':
             operation.add_argument('--review-file', type=Path, required=True)
+        if command == 'resolve':
+            operation.add_argument('--resolution', choices=('accepted', 'abandoned'), required=True)
+        if command == 'reconcile-integration':
+            operation.add_argument('--attempt-id', required=True)
+        if command in ('resolve', 'reconcile-integration'):
+            operation.add_argument('--continuation-sha256')
     for operation in ('enroll-propose', 'enroll-approve'):
         enroll = commands.add_parser(operation)
         enroll.add_argument('issue_url', nargs='?')
@@ -471,6 +480,7 @@ def main():
         enroll.add_argument('--repository-root', required=True, type=Path)
         enroll.add_argument('--candidate', required=True, metavar='COMMIT')
         enroll.add_argument('--scope-file', type=Path)
+        enroll.add_argument('--mission-id')
         enroll.add_argument('--runtime-dependency', action='append', default=[])
         enroll.add_argument('--python314-inventory', type=Path)
         enroll.add_argument('--allow-linux-windows-test-skips', action='store_true')
@@ -488,7 +498,7 @@ def main():
             enroll.add_argument('--' + flag)
     args = parser.parse_args()
     home = Path(__file__).resolve().parents[1]
-    if args.command in ('run', 'resume', 'run-status', 'integrate', 'review-submit') and args.install_root is not None:
+    if args.command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration') and args.install_root is not None:
         if not args.install_root.is_absolute() or not args.candidate:
             print('WindKnot blocked: explicit_install_root_requires_candidate', file=sys.stderr)
             return 1
@@ -514,6 +524,8 @@ def main():
                 arguments.extend(['--candidate', args.candidate])
             if args.scope_file is not None:
                 arguments.extend(['--scope-file', str(args.scope_file)])
+            if args.mission_id is not None:
+                arguments.extend(['--mission-id', args.mission_id])
             for path in args.runtime_dependency:
                 arguments.extend(['--runtime-dependency', path])
             if args.python314_inventory is not None:
@@ -538,7 +550,7 @@ def main():
                     arguments.extend(['--' + name.replace('_', '-'), value])
             result = subprocess.run(arguments, cwd=source, timeout=60)
             return result.returncode
-        elif command in ('run', 'resume', 'run-status', 'integrate', 'review-submit'):
+        elif command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration'):
             selected_policy, _ = load_policy(home, headless=True)
             if not is_sha(selected_policy.get('consumer_sha256')):
                 raise Blocked('consumer_capability_not_approved')
@@ -554,6 +566,14 @@ def main():
                 arguments.append('--execute-trusted-integration')
             if command == 'review-submit':
                 arguments.extend(['--review-file', str(args.review_file)])
+            if command == 'run-status' and args.mission_id is not None:
+                arguments.extend(['--mission-id', args.mission_id])
+            if command == 'resolve':
+                arguments.extend(['--resolution', args.resolution])
+            if command == 'reconcile-integration':
+                arguments.extend(['--attempt-id', args.attempt_id])
+            if command in ('run-status', 'resolve', 'reconcile-integration') and args.continuation_sha256 is not None:
+                arguments.extend(['--continuation-sha256', args.continuation_sha256])
             result = subprocess.run(arguments,
                                     cwd=source, timeout=3600)
             return result.returncode
