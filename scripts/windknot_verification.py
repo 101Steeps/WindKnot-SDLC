@@ -2209,9 +2209,11 @@ def capability_proposal(discovery, home, expected_tests, qualification_path,
 
 def validate_standing_policy(value):
     """Validate the owner-authored bounds for routine mission enrollment."""
-    require(isinstance(value, dict) and set(value) == {
+    required = {
         'schema', 'repositories', 'engineering_scope', 'model_roles',
-        'execution_privileges', 'review_disclosure', 'resource_limits'},
+        'execution_privileges', 'review_disclosure', 'resource_limits'}
+    optional = {'verification_profiles', 'review_profiles'}
+    require(isinstance(value, dict) and required <= set(value) <= required | optional,
         'invalid_standing_policy')
     require(type(value['schema']) is int and value['schema'] == 1, 'invalid_standing_policy')
     repositories = value['repositories']
@@ -2231,7 +2233,12 @@ def validate_standing_policy(value):
             and all(isinstance(roles[name], str) and re.fullmatch(r'[a-f0-9]{64}', roles[name])
                     for name in ('engineer', 'reviewer')), 'invalid_standing_policy')
     privileges = value['execution_privileges']
-    require(privileges == ['approved_verification', 'local_commit'], 'invalid_standing_policy')
+    permitted_privileges = {'approved_verification', 'local_commit',
+                             'trusted_host_docker_integration', 'independent_cloud_review'}
+    require(isinstance(privileges, list) and all(isinstance(item, str) for item in privileges)
+            and privileges == sorted(set(privileges))
+            and {'approved_verification', 'local_commit'} <= set(privileges)
+            and set(privileges) <= permitted_privileges, 'invalid_standing_policy')
     require(value['review_disclosure'] in ('local_only', 'approved_issue_scope_candidate_and_verification'),
             'invalid_standing_policy')
     limits = value['resource_limits']
@@ -2242,6 +2249,61 @@ def validate_standing_policy(value):
         and limits['max_inference_calls'] == 12 and limits['max_generated_tokens'] == 24000
         and limits['max_elapsed_seconds'] == 780 and limits['max_prompt_bytes'] == 14000,
         'invalid_standing_policy')
+    verification_profiles = value.get('verification_profiles', [])
+    require(isinstance(verification_profiles, list)
+            and verification_profiles == sorted(verification_profiles, key=lambda item: digest(encode(item)))
+            and len({digest(encode(item)) for item in verification_profiles}) == len(verification_profiles),
+            'invalid_standing_policy')
+    for profile in verification_profiles:
+        require(isinstance(profile, dict), 'invalid_standing_policy')
+        kind = profile.get('kind')
+        common = {'kind', 'image', 'driver_sha256', 'expected_tests', 'import_root', 'module',
+                  'source', 'inventory_driver_sha256', 'test_ids', 'regression_test_id', 'allowed_skips'}
+        scoped = kind == 'python314-unittest-scoped'
+        require(set(profile) == common | ({'integration_authority', 'symbol_replacement', 'review_on_reject'}
+                                          if scoped else set())
+                and kind in ('python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped'),
+                'invalid_standing_policy')
+        driver = PY314_REPOSITORY_DRIVER if scoped else PY314_WINDOWS_REPOSITORY_DRIVER
+        inventory_driver = PY314_INVENTORY_DRIVER if scoped else PY314_WINDOWS_INVENTORY_DRIVER
+        require(profile.get('image') == consumer.PY314_REPOSITORY_IMAGE
+                and profile.get('driver_sha256') == digest(driver)
+                and profile.get('inventory_driver_sha256') == digest(inventory_driver)
+                and type(profile.get('expected_tests')) is int
+                and 1 <= profile['expected_tests'] <= limits['max_expected_tests']
+                and profile.get('allowed_skips') == LINUX_WINDOWS_SKIPS,
+                'invalid_standing_policy')
+        root = policy.validate_import_root(profile.get('import_root'))
+        ids = profile.get('test_ids')
+        require(root not in ('', '.') and isinstance(profile.get('module'), str)
+                and profile['module'].isidentifier()
+                and profile.get('source') == (Path(root) / (profile['module'] + '.py')).as_posix()
+                and isinstance(ids, list) and all(isinstance(item, str) and 0 < len(item) <= 300
+                                                  for item in ids)
+                and ids == sorted(set(ids)) and len(ids) == profile['expected_tests']
+                and profile.get('regression_test_id') in ids
+                and set(LINUX_WINDOWS_SKIPS) <= set(ids), 'invalid_standing_policy')
+        if scoped:
+            require(profile.get('integration_authority') == 'trusted-local-operator-host-docker'
+                    and profile.get('symbol_replacement') is True
+                    and profile.get('review_on_reject') == 'stop'
+                    and 'trusted_host_docker_integration' in privileges,
+                    'invalid_standing_policy')
+        else:
+            require('trusted_host_docker_integration' not in privileges, 'invalid_standing_policy')
+    require('trusted_host_docker_integration' not in privileges
+            or any(item['kind'] == 'python314-unittest-scoped' for item in verification_profiles),
+            'invalid_standing_policy')
+    review_profiles = value.get('review_profiles', [])
+    cloud_review = {'kind': 'cloud', 'provider': 'codex', 'fresh_context': True,
+                    'disclosure': 'approved_issue_scope_candidate_and_verification'}
+    require(isinstance(review_profiles, list) and (review_profiles == [cloud_review] or not review_profiles),
+            'invalid_standing_policy')
+    if review_profiles:
+        require(value['review_disclosure'] == cloud_review['disclosure']
+                and 'independent_cloud_review' in privileges, 'invalid_standing_policy')
+    else:
+        require('independent_cloud_review' not in privileges, 'invalid_standing_policy')
     return value
 
 
@@ -2305,18 +2367,36 @@ def standing_mission_fits(policy_value, discovery, proposal):
     review = capability_value['review']
     limits = policy_value['resource_limits']
     verification = capability_value.get('verification', {})
-    return (discovery['repository'] in policy_value['repositories']
+    base = (discovery['repository'] in policy_value['repositories']
             and {'source': spec['source'], 'symbol': spec['symbol']} in policy_value['engineering_scope']
             and capability_value['engineer_digest'] == policy_value['model_roles']['engineer']
+            and capability_value.get('allow_local_commit') is True
+            and verification.get('expected_tests', 0) <= limits['max_expected_tests'])
+    if not base:
+        return False
+    legacy_fields = {
+        'python311-unittest': {'kind', 'image', 'driver_sha256', 'expected_tests'},
+        'python311-unittest-nested': {'kind', 'image', 'driver_sha256', 'expected_tests',
+                                     'import_root', 'module', 'source'},
+        'python314-unittest-nested': {'kind', 'image', 'driver_sha256', 'expected_tests',
+                                     'import_root', 'module', 'source', 'inventory_driver_sha256',
+                                     'test_ids', 'regression_test_id'},
+    }
+    legacy_verification = set(verification) == legacy_fields.get(verification.get('kind'))
+    exact_verification = any(encode(verification) == encode(approved)
+                             for approved in policy_value.get('verification_profiles', []))
+    if not (legacy_verification or exact_verification):
+        return False
+    if review.get('kind') == 'cloud':
+        exact_review = any(encode(review) == encode(approved)
+                           for approved in policy_value.get('review_profiles', []))
+        return (exact_verification and exact_review
+                and 'independent_cloud_review' in policy_value['execution_privileges']
+                and policy_value['review_disclosure'] == review.get('disclosure'))
+    return (set(review) == {'digest', 'fresh_context', 'qualification', 'qualification_sha256'}
             and review.get('digest') == policy_value['model_roles']['reviewer']
             and review.get('kind') != 'cloud'
-            and policy_value['review_disclosure'] == 'local_only'
-            and capability_value.get('allow_local_commit') is True
-            and verification.get('kind') in {'python311-unittest', 'python311-unittest-nested',
-                'python314-unittest-nested'}
-            and not any(key in verification for key in ('allowed_skips', 'integration_authority',
-                                                         'symbol_replacement'))
-            and verification.get('expected_tests', 0) <= limits['max_expected_tests'])
+            and policy_value['review_disclosure'] == 'local_only')
 
 
 def approve_enrollment(home, candidate, initial_discovery, initial_proposal, refresh, confirm):
