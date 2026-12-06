@@ -351,6 +351,69 @@ class ManagedConsumerCliTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'existing_consumer_approval_preserved'):
                         verification.approve_enrollment(private, 'candidate', draft, proposal,
                             lambda: (draft, proposal), lambda _: True)
+                # Two separately approved slices of the same issue retain distinct identities.
+                import copy
+                from windknot_store import lock
+                sequence = Path(tmp) / 'sequence'
+                sequence.mkdir()
+                atomic_json(sequence / 'consumer.json', {})
+                atomic_json(sequence / 'policy.json', {'schema': 1, 'required_checks': ['linux-scripted'],
+                    'consumer_sha256': digest((sequence / 'consumer.json').read_bytes())})
+                first = verification.capability_proposal(draft, sequence, 2, None, docker, scanner,
+                    'Synthetic Owner', 'owner@example.test', cloud_review=True, mission_id='a' * 32)
+                second_draft = copy.deepcopy(draft)
+                second_draft['proposed_scope']['spec']['requirement'] = 'Return three.'
+                second_draft['proposed_scope']['spec']['regression']['expected'] = 3
+                second_draft['proposed_scope']['sha256'] = digest(consumer.encode(second_draft['proposed_scope']['spec']))
+                second = verification.capability_proposal(second_draft, sequence, 2, None, docker, scanner,
+                    'Synthetic Owner', 'owner@example.test', cloud_review=True, mission_id='b' * 32)
+                with patch.object(verification.Store, 'load', return_value=({'source_sha256': 'runtime'}, None)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    verification.approve_enrollment(sequence, 'candidate', draft, first,
+                        lambda: (draft, first), lambda _: True)
+                    first_run = verification.IssueRun(sequence, url, 'runtime', 'a' * 32)
+                    first_run.directory.mkdir(parents=True)
+                    atomic_json(first_run.directory / 'state.json', {'url': url, 'runtime': 'runtime',
+                        'status': 'BLOCKED', 'reason': 'interrupted_effect_completion_unknown',
+                        'capability_sha256': first['capability_sha256'],
+                        'approval_sha256': digest((sequence / 'state/enrollments' /
+                            first['proposal_id'] / 'approval.json').read_bytes())})
+                    with self.assertRaises(FileNotFoundError):
+                        verification.approve_enrollment(sequence, 'candidate', second_draft, second,
+                            lambda: (second_draft, second), lambda _: True)
+                    with self.assertRaisesRegex(ValueError, 'mission_not_ready_for_acceptance'):
+                        verification.resolve_mission(first_run, 'accepted', lambda _: True)
+                    verification.resolve_mission(first_run, 'abandoned', lambda _: True)
+                    original_state = (first_run.directory / 'state.json').read_bytes()
+                    with lock(sequence / 'state/consumer.lock', 'test_lock'):
+                        with self.assertRaisesRegex(Blocked, 'consumer_busy'):
+                            verification.approve_enrollment(sequence, 'candidate', second_draft, second,
+                                lambda: (second_draft, second), lambda _: True)
+                    write = verification.atomic_json
+                    def interrupted(path, value):
+                        if path == sequence / 'policy.json':
+                            raise OSError('interrupted activation')
+                        return write(path, value)
+                    with patch.object(verification, 'atomic_json', side_effect=interrupted):
+                        with self.assertRaises(OSError):
+                            verification.approve_enrollment(sequence, 'candidate', second_draft, second,
+                                lambda: (second_draft, second), lambda _: True)
+                    with self.assertRaisesRegex(ValueError, 'consumer_capability_not_approved'):
+                        verification.capability(sequence, 'runtime')
+                    verification.approve_enrollment(sequence, 'candidate', second_draft, second,
+                        lambda: (second_draft, second), lambda _: True)
+                    self.assertEqual((first_run.directory / 'state.json').read_bytes(), original_state)
+                    historic = verification.IssueRun(sequence, url, 'runtime', 'a' * 32, historical=True)
+                    self.assertEqual(historic.status()['reason'], 'interrupted_effect_completion_unknown')
+                    self.assertNotEqual(first_run.key, verification.IssueRun(sequence, url, 'runtime', 'b' * 32).key)
+                    approval = sequence / 'state/enrollments' / first['proposal_id'] / 'approval.json'
+                    saved = approval.read_bytes()
+                    changed = json.loads(saved)
+                    changed['capability']['baseline'] = '0' * 40
+                    atomic_json(approval, changed)
+                    with self.assertRaisesRegex(ValueError, 'historical_approval_changed'):
+                        historic.status()
+                    approval.write_bytes(saved)
                     atomic_json(private / 'consumer.json', {})
                     atomic_json(private / 'policy.json', [])
                     with self.assertRaisesRegex(ValueError, 'existing_consumer_approval_preserved'):

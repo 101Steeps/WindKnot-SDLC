@@ -378,7 +378,7 @@ def run_diagnostic(mission, run_id, client=None):
     return receipt
 
 
-def resume(run_id):
+def resume(run_id, historical_root=None):
     if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', run_id):
         raise ValueError('scope_denied')
     out = STORE / run_id
@@ -389,14 +389,14 @@ def resume(run_id):
     policy = strict_json(raw.decode('utf-8'))
     if policy.get('schema_version') == 2:
         from lite_profiles import verify_bound
-        verify_bound(out, policy, receipt)
+        verify_bound(out, policy, receipt, root_override=historical_root)
         checks = out / 'execution.json'
         if checks.exists():
             from lite_profiles import read_execution
-            receipt = {**receipt, 'execution': read_execution(checks, receipt, policy['consumer_root'])['state']}
+            receipt = {**receipt, 'execution': read_execution(checks, receipt, policy['consumer_root'], root_override=historical_root)['state']}
         return receipt
     for name, digest in receipt['inventory'].items():
-        if sha(safe_file(Path(policy['consumer_root']), name).read_bytes()) != digest:
+        if sha(safe_file(Path(historical_root if historical_root is not None else policy['consumer_root']), name).read_bytes()) != digest:
             raise ValueError('source_changed')
     if 'candidate_sha256' not in receipt:
         raise ValueError('interrupted_requires_reconciliation_no_automatic_replay')

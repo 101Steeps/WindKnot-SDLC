@@ -225,11 +225,11 @@ def proposal(data, task, files, scopes):
     return updated, touched
 
 
-def read_inputs(policy):
+def read_inputs(policy, root_override=None):
     entries = policy['inputs']
     require(isinstance(entries, dict) and 1 <= len(entries) <= 12 and
             len({p.casefold() for p in entries}) == len(entries))
-    root = Path(policy['consumer_root'])
+    root = Path(root_override if root_override is not None else policy['consumer_root'])
     require(root.is_absolute())
     files = {}
     for name, entry in entries.items():
@@ -340,7 +340,7 @@ def verify_snapshot(root, files):
     require(found == expected, 'unattributed_edit')
 
 
-def repair_parent(policy, seen):
+def repair_parent(policy, seen, root_override=None):
     repair_tasks = [t for t in policy['tasks'] if t['stage'] in {'review_repair', 'executable_repair'}]
     ref = policy.get('parent')
     if not ref:
@@ -359,7 +359,7 @@ def repair_parent(policy, seen):
             parent_policy['inputs'] == policy['inputs'] and
             receipt['policy_sha256'] == digest(raw) and
             receipt['candidate_sha256'] == ref['candidate_sha256'])
-    files = verify_bound(parent, parent_policy, receipt, seen | {run_id})
+    files = verify_bound(parent, parent_policy, receipt, seen | {run_id}, root_override=root_override)
     prior_tasks = set(receipt['consumed_tasks'])
     require(not prior_tasks.intersection(t['id'] for t in policy['tasks']))
     for task in repair_tasks:
@@ -435,10 +435,10 @@ def reconstruct(out, policy, receipt, base, initial):
     return files, render_patch(base, files)
 
 
-def verify_bound(out, policy, receipt, seen=None):
+def verify_bound(out, policy, receipt, seen=None, root_override=None):
     require('candidate_sha256' in receipt, 'interrupted_requires_reconciliation_no_automatic_replay')
-    base = read_inputs(policy)
-    _, parent = repair_parent(policy, seen if seen is not None else {out.name})
+    base = read_inputs(policy, root_override=root_override)
+    _, parent = repair_parent(policy, seen if seen is not None else {out.name}, root_override=root_override)
     files, patch = reconstruct(out, policy, receipt, base, parent if parent is not None else base)
     require(digest(patch) == receipt['candidate_sha256'] and
             inventory(files) == receipt['candidate_inventory'] and
@@ -502,7 +502,7 @@ def task_prompt(task, files, feedback, *, excerpts=False):
             + json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
 
 
-def read_execution(path, receipt, consumer_root):
+def read_execution(path, receipt, consumer_root, root_override=None):
     require(not link(path) and path.stat().st_size <= 16384, 'invalid_execution_evidence')
     evidence = core.strict_json(path.read_text(encoding='utf-8'))
     require(evidence['run_id'] == receipt['run_id'] and
@@ -521,7 +521,7 @@ def read_execution(path, receipt, consumer_root):
     execution_inputs = evidence.get('execution_inputs', {})
     require(isinstance(execution_inputs, dict) and len(execution_inputs) <= 16,
             'invalid_execution_evidence')
-    root = Path(consumer_root)
+    root = Path(root_override if root_override is not None else consumer_root)
     for name, expected in execution_inputs.items():
         require(isinstance(expected, str) and HASH.fullmatch(expected), 'invalid_execution_evidence')
         try:

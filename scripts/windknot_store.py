@@ -66,7 +66,7 @@ def lock(path, blocker):
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Blocked(blocker) from None
-        yield
+        yield handle
 
 
 def git(root, *args):

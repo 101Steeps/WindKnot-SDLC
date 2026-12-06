@@ -284,6 +284,46 @@ class DeliveryIntegrationTests(unittest.TestCase):
         self.assertEqual(result, again)
         self.assertEqual((engineer.calls, reviewer.calls), (1, 1))
 
+    def test_same_issue_missions_have_isolated_delivery_and_historical_status(self):
+        import copy
+        def approve_with_receipt(identifier, proposal_id):
+            self.value['mission_id'] = identifier
+            self.approve()
+            capability_hash = digest((self.home / 'consumer.json').read_bytes())
+            enrollment = self.home / 'state/enrollments' / proposal_id
+            enrollment.mkdir(parents=True)
+            proposal = {'proposal_id': proposal_id, 'capability': copy.deepcopy(self.value),
+                        'capability_sha256': capability_hash}
+            atomic_json(enrollment / 'proposal.json', proposal)
+            atomic_json(enrollment / 'approval.json', {'proposal_id': proposal_id,
+                'proposal_sha256': digest(delivery.encode(proposal)), 'capability': copy.deepcopy(self.value),
+                'capability_sha256': capability_hash})
+            atomic_json(self.home / 'policy.json', {'consumer_sha256': capability_hash,
+                'mission_approval_sha256': digest((enrollment / 'approval.json').read_bytes())})
+        self.value['mission_id'] = 'a' * 32
+        approve_with_receipt('a' * 32, 'c' * 64)
+        first = delivery.IssueRun(self.home, self.url, 'synthetic-runtime', 'a' * 32)
+        result = delivery.progress_issue(first, ScriptedEngineer([(self.old, self.good)]), ScriptedReviewer())
+        self.assert_delivered(result, first)
+        first_id = result['provenance_run']
+        delivery.resolve_mission(first, 'accepted', lambda _: True)
+        saved = (first.directory / 'state.json').read_bytes()
+        approve_with_receipt('b' * 32, 'd' * 64)
+        second = delivery.IssueRun(self.home, self.url, 'synthetic-runtime', 'b' * 32)
+        other = delivery.progress_issue(second, ScriptedEngineer([(self.old, self.good)]), ScriptedReviewer())
+        self.assert_delivered(other, second)
+        self.assertEqual(first_id, other['provenance_run'])  # Same logical ID, different mission stores.
+        self.assertNotEqual(first.key, second.key)
+        self.assertNotEqual(result['worktree'], other['worktree'])
+        self.assertEqual((first.directory / 'state.json').read_bytes(), saved)
+        historic = delivery.IssueRun(self.home, self.url, 'synthetic-runtime', 'a' * 32, historical=True)
+        self.assertEqual(historic.status()['commit'], result['commit'])
+        # Integrating the first delivery advances the shared consumer checkout.
+        git(self.root, 'merge', '--ff-only', result['commit'])
+        self.assertEqual(historic.status()['commit'], result['commit'])
+        with self.assertRaisesRegex(ValueError, 'historical_mission_read_only'):
+            delivery.progress_issue(historic, ScriptedEngineer([]), ScriptedReviewer())
+
     def test_local_contract_uses_same_delivery_and_rejects_changed_bytes(self):
         contract = self.base / 'local-requirement.json'
         atomic_json(contract, self.requirement)
@@ -332,7 +372,11 @@ class DeliveryIntegrationTests(unittest.TestCase):
     def test_cloud_first_scoped_then_trusted_integration(self):
         self._nested_delivery(True, windows_skips=True, scoped=True, cloud=True)
 
-    def _nested_delivery(self, py314, preflight_failure=None, windows_skips=False, scoped=False, reject_review=False, cloud=False):
+    def test_interrupted_trusted_integration_is_not_replayed(self):
+        self._nested_delivery(True, windows_skips=True, scoped=True, cloud=True, interrupted_integration=True)
+
+    def _nested_delivery(self, py314, preflight_failure=None, windows_skips=False, scoped=False, reject_review=False, cloud=False,
+                         interrupted_integration=False):
         (self.root / 'scripts').mkdir()
         git(self.root, 'mv', 'example.py', 'scripts/example.py')
         if preflight_failure == 'skip':
@@ -462,6 +506,10 @@ class DeliveryIntegrationTests(unittest.TestCase):
             runtime_identity = {'commit': 'a' * 40, 'source_sha256': 'c' * 64}
             with patch.object(delivery.Store, 'load', return_value=(runtime_identity, lite.ROOT)):
                 proposal = delivery.external_proposal(run, 'a' * 40, report)
+                delivery.resolve_mission(run, 'abandoned', lambda _: True)
+                with self.assertRaisesRegex(ValueError, 'mission_already_resolved'):
+                    delivery.external_proposal(run, 'a' * 40, report)
+                (run.primary_directory / 'resolution.json').unlink()  # Synthetic fixture reset.
                 with self.assertRaisesRegex(ValueError, 'owner_approval_denied'):
                     delivery.external_approve(delivery.IssueRun(self.home, self.url, 'synthetic-runtime'),
                                               proposal, lambda _: False)
@@ -484,6 +532,11 @@ class DeliveryIntegrationTests(unittest.TestCase):
                     delivery.external_proposal(run, 'a' * 40, report)
                 candidate_path.write_bytes(candidate_bytes)
                 fingerprint = delivery.external_approve(run, proposal, lambda _: True)
+                primary = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+                delivery.resolve_mission(primary, 'abandoned', lambda _: True)
+                with self.assertRaisesRegex(ValueError, 'mission_already_resolved'):
+                    delivery.external_resume(delivery.IssueRun(self.home, self.url, 'synthetic-runtime'), fingerprint)
+                (primary.directory / 'resolution.json').unlink()  # Synthetic fixture reset.
                 continuation = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
                 original_review_path = self.home / 'state/issues' / run.key / 'review-0.json'
                 original_review_path.write_bytes(original_review + b' ')
@@ -497,6 +550,20 @@ class DeliveryIntegrationTests(unittest.TestCase):
                 self.assertEqual((self.home / 'state/issues' / run.key / 'review-0.json').read_bytes(), original_review)
                 result = delivery.trusted_integration(continuation)
                 self.assertEqual(result['status'], 'READY_FOR_INTEGRATION')
+                # A delivered legacy continuation requires its own final decision.
+                receipt_id = 'e' * 64
+                receipt_dir = self.home / 'state/enrollments' / receipt_id
+                receipt_dir.mkdir(parents=True)
+                capability_hash = digest((self.home / 'consumer.json').read_bytes())
+                retained = {'proposal_id': receipt_id, 'capability': self.value,
+                            'capability_sha256': capability_hash}
+                atomic_json(receipt_dir / 'proposal.json', retained)
+                atomic_json(receipt_dir / 'approval.json', {'proposal_id': receipt_id,
+                    'proposal_sha256': digest(delivery.encode(retained)), 'capability': self.value,
+                    'capability_sha256': capability_hash})
+                decision = delivery.resolve_mission(continuation, 'accepted', lambda _: True)
+                self.assertEqual(decision['continuation'], fingerprint)
+                self.assertTrue((continuation.primary_directory / 'resolution.json').exists())
                 saved = report.read_bytes()
                 report.write_bytes(saved + b' changed')
                 with self.assertRaisesRegex(ValueError, 'external_review_changed'):
@@ -508,12 +575,45 @@ class DeliveryIntegrationTests(unittest.TestCase):
             self.assertEqual(run.status(), outcome)
             self.assertEqual(outcome['verification']['qualification'], 'scoped')
             if cloud:
+                real_run = subprocess.run
+                def failed_driver(command, *args, **kwargs):
+                    if delivery.TRUSTED_INTEGRATION_DRIVER in command:
+                        kwargs['stdout'].write(b'retained stdout')
+                        kwargs['stderr'].write(b'retained stderr')
+                        if interrupted_integration:
+                            raise KeyboardInterrupt()
+                        return subprocess.CompletedProcess(command, 1)
+                    return real_run(command, *args, **kwargs)
+                with patch.object(subprocess, 'run', side_effect=failed_driver):
+                    if interrupted_integration:
+                        with self.assertRaises(KeyboardInterrupt):
+                            delivery.trusted_integration(run)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'trusted_integration_failed'):
+                            delivery.trusted_integration(run)
+                attempts = run.directory / 'integration-attempts'
+                first_attempt = next(attempts.iterdir())
+                self.assertEqual((first_attempt / 'integration.stdout').read_bytes(), b'retained stdout')
+                self.assertEqual((first_attempt / 'integration.stderr').read_bytes(), b'retained stderr')
+                if interrupted_integration:
+                    self.assertFalse((first_attempt / 'finished.json').exists())
+                    with self.assertRaisesRegex(ValueError, 'integration_interrupted_requires_resolution'):
+                        delivery.trusted_integration(run)
+                    self.assertEqual(len(list(attempts.iterdir())), 1)
+                    with self.assertRaisesRegex(ValueError, 'owner_approval_denied'):
+                        delivery.reconcile_integration(run, first_attempt.name, lambda _: False)
+                    delivery.reconcile_integration(run, first_attempt.name, lambda _: True)
+                else:
+                    self.assertEqual(json.loads((first_attempt / 'finished.json').read_bytes())['status'], 'failed')
                 with patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
                     outcome = delivery.trusted_integration(run)
+                self.assertEqual(len(list(attempts.iterdir())), 2)
+                self.assertEqual((first_attempt / 'integration.stdout').read_bytes(), b'retained stdout')
+                self.assertEqual((first_attempt / 'integration.stderr').read_bytes(), b'retained stderr')
             else:
                 outcome = delivery.trusted_integration(run)
             self.assert_delivered(outcome, run)
-            output = run.directory / 'integration.stdout'
+            output = run.directory / 'integration-attempts' / outcome['integration_attempt'] / 'integration.stdout'
             saved = output.read_bytes()
             output.write_bytes(saved + b'tampered')
             with self.assertRaisesRegex(ValueError, 'integration_evidence_changed'):
