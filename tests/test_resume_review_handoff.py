@@ -35,7 +35,7 @@ class ResumeReviewTests(unittest.TestCase):
             self.assertEqual(runtime.main(), 0)
             arguments = process.call_args.args[0]
             self.assertEqual(arguments[4], 'resume')
-            self.assertEqual(arguments[-2:], ['--review-file', '/tmp/review.json'])
+            self.assertEqual(arguments[-2:], ['--review-file', str(Path('/tmp/review.json'))])
             self.assertEqual(process.call_args.kwargs['timeout'], 7500)
 
     def test_resume_selects_submission_only_when_review_file_supplied(self):
