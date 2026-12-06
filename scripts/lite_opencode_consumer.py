@@ -48,6 +48,23 @@ def encode(value):
     return json.dumps(value, sort_keys=True).encode('ascii')
 
 
+def failure_details(stderr, selector):
+    marker = re.search(rb'^AssertionError: case_failure=(\{[^\r\n]+\})$', stderr, re.M)
+    require(marker is not None, 'verification_failure_details_missing')
+    details = lite.strict_json(marker.group(1).decode('utf-8'))
+    require(isinstance(details, dict) and details.keys() == {'args', 'expected', 'actual'}
+            and any(encode([details['args'], details['expected']])
+                    == encode([case['args'], case['expected']])
+                    for case in (selector['regression'], *selector['compatibility'])),
+            'verification_failure_details_unapproved')
+    mismatch = (encode(details['actual']) != encode(details['expected'])
+                if selector.get('comparison') == 'type_sensitive'
+                else details['actual'] != details['expected'])
+    require(mismatch,
+            'verification_failure_details_not_failing')
+    return details
+
+
 def catalog():
     return read_json(ADMISSIONS)
 
@@ -162,9 +179,17 @@ class ConsumerTask:
         if phase == 'repair':
             proof_path = safe(self.directory / 'check.acceptance.json')
             failure = read_execution(proof_path, parent, self.root)
+            stderr_path = safe(self.directory / f"check.{failure['stderr_sha256']}.stderr.txt")
+            stderr = stderr_path.read_bytes()
+            require(len(stderr) <= 65536 and lite.sha(stderr) == failure['stderr_sha256'],
+                    'unbound_verification_failure_details')
+            case_failure = failure_details(stderr, self.selector)
             task.update(parent_task_id=self.run_id('tests'),
                         failure='The candidate failed the authorized offline checks. Satisfy the stated '
-                                'behaviour and preserve compatibility. Do not change the regression.',
+                                'behaviour and preserve compatibility. Do not change the regression. '
+                                'Exact failing approved case (JSON): ' +
+                                json.dumps(case_failure, sort_keys=True, separators=(',', ':'),
+                                           ensure_ascii=False),
                         evidence={**{key: failure[key] for key in ('candidate_sha256', 'exit_code', 'selector_id')},
                                   'sha256': register_evidence(proof_path)['evidence_sha256']})
         return result
