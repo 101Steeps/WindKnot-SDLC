@@ -144,12 +144,38 @@ def interval_delta(start, end):
     left, right = start.get('tokens'), end.get('tokens')
     if not isinstance(left, dict) or not isinstance(right, dict):
         return None
+    
+    def validate_counter(val):
+        if val is None:
+            return None
+        if isinstance(val, bool) or type(val) is not int or val < 0:
+            return None
+        return val
+
     deltas = []
     for key in ('input', 'cached_input', 'output', 'reasoning_output', 'cache_write_input'):
-        a, b = left.get(key), right.get(key)
-        if any(value is not None and (type(value) is not int or value < 0) for value in (a, b)):
+        a_raw, b_raw = left.get(key), right.get(key)
+        a, b = validate_counter(a_raw), validate_counter(b_raw)
+        
+        if a_raw is not None and a is None:
             return None
-        if a is not None and b is not None and b < a:
+        if b_raw is not None and b is None:
             return None
-        deltas.append(None if a is None or b is None else b - a)
+            
+        if a is not None and b is not None:
+            if key == 'input' and b > a:
+                return None
+            if key == 'cached_input' and b > a:
+                return None
+            if key == 'output' and b > a:
+                return None
+            if key == 'reasoning_output' and b > a:
+                return None
+            if b < a:
+                return None
+                
+            deltas.append(b - a)
+        else:
+            deltas.append(None)
+            
     return normalize_tokens(*deltas)
