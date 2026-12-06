@@ -167,6 +167,18 @@ class ConsumerRouting(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'regression_not_admitted'):
                 consumer.vet_regression(invalid, selector)
 
+    def test_verification_failure_feedback_is_case_specific_and_admitted(self):
+        selector = consumer.ConsumerTask('one--fix').selector
+        diagnostic = (b'AssertionError: case_failure={"actual":10,"args":[],"expected":11}\n')
+        self.assertEqual(consumer.failure_details(diagnostic, selector),
+                         {'actual': 10, 'args': [], 'expected': 11})
+        with self.assertRaisesRegex(ValueError, 'verification_failure_details_unapproved'):
+            consumer.failure_details(
+                b'AssertionError: case_failure={"actual":10,"args":["other"],"expected":11}\n',
+                selector)
+        with self.assertRaisesRegex(ValueError, 'verification_failure_details_missing'):
+            consumer.failure_details(b'AssertionError: 10 != 11\n', selector)
+
     def test_narrow_prompt_does_not_narrow_full_file_edit_validation(self):
         self.register_policy()
         task = consumer.ConsumerTask(self.local_preview()['id'])

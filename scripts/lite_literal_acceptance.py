@@ -74,7 +74,11 @@ def main(mode):
     else:
         for case in [case, *config['compatibility']]:
             def verify(case=case):
-                unittest.TestCase().assertTrue(compare(invoke(*case['args']), case['expected']))
+                actual = invoke(*case['args'])
+                if not compare(actual, case['expected']):
+                    detail = {'args': case['args'], 'expected': case['expected'], 'actual': actual}
+                    raise AssertionError('case_failure=' + json.dumps(
+                        detail, sort_keys=True, separators=(',', ':'), allow_nan=False))
             suite.addTest(unittest.FunctionTestCase(verify))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if mode == 'red':
