@@ -465,8 +465,8 @@ def main():
             operation.add_argument('--continuation-sha256')
         if command == 'integrate':
             operation.add_argument('--execute-trusted-integration', action='store_true')
-        if command == 'review-submit':
-            operation.add_argument('--review-file', type=Path, required=True)
+        if command in ('resume', 'review-submit'):
+            operation.add_argument('--review-file', type=Path, required=command == 'review-submit')
         if command == 'resolve':
             operation.add_argument('--resolution', choices=('accepted', 'abandoned'), required=True)
         if command == 'reconcile-integration':
@@ -564,7 +564,7 @@ def main():
                          args.issue_url, '--home', str(home), '--runtime', identity['source_sha256']]
             if command == 'integrate' and args.execute_trusted_integration:
                 arguments.append('--execute-trusted-integration')
-            if command == 'review-submit':
+            if command in ('resume', 'review-submit') and args.review_file is not None:
                 arguments.extend(['--review-file', str(args.review_file)])
             if command == 'run-status' and args.mission_id is not None:
                 arguments.extend(['--mission-id', args.mission_id])

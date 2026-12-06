@@ -170,8 +170,14 @@ each nonnegative or null), `verdict`, `summary` and `findings` (objects with
 `id` and `detail`). An accept has no findings; a reject has at least one.
 Null usage is unknown, not zero. The request and report are private records.
 
-Submit the report with `windknot review-submit ISSUE_URL --candidate COMMIT
---review-file /absolute/path/to/report.json`. The existing owner-approved
+Submit the report with `windknot resume ISSUE_URL --candidate COMMIT
+--review-file /absolute/path/to/report.json` (the existing `review-submit`
+command also remains available). Resume without a review file continues the
+existing deterministic progression; supplying one uses the same validated
+review-submission path. For an approved scoped profile, resume also runs the
+authorized trusted integration after delivery, stopping at the final owner
+acceptance. A failed integration is not retried automatically; an interrupted
+attempt requires the existing reconciliation process. The existing owner-approved
 capability authorizes this review; no second routine approval is needed. The
 harness revalidates admission, baseline, candidate, scoped evidence and request
 before accepting a report. Rejection stops without delivery; acceptance passes

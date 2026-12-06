@@ -1531,7 +1531,7 @@ def integration_environment(value, inherited):
     return environment
 
 
-def trusted_integration(run):
+def trusted_integration(run, *, automatic=False):
     """Run candidate tests with operator authority; this is not a sandbox."""
     with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy') as consumer_lock, \
             lock(run.directory / 'state.lock', 'issue_busy'):
@@ -1546,9 +1546,11 @@ def trusted_integration(run):
         attempts = consumer.safe(run.directory / 'integration-attempts')
         attempts.mkdir(parents=True, exist_ok=True)
         completed = []
+        previous_attempts = False
         for previous in attempts.iterdir():
             if previous.name.startswith('.reserve-') and previous.is_dir() and not link(previous):
                 continue
+            previous_attempts = True
             require(previous.is_dir() and re.fullmatch(r'[a-f0-9]{32}', previous.name)
                     and (previous / 'started.json').is_file()
                     and ((previous / 'finished.json').is_file() or (previous / 'reconciled.json').is_file()),
@@ -1634,6 +1636,7 @@ def trusted_integration(run):
             atomic_json(run.directory / 'state.json', state)
             delivery_report(run, state)
             return state
+        require(not automatic or not previous_attempts, 'integration_requires_explicit_recovery')
         attempt_id = uuid4().hex
         attempt = attempts / attempt_id
         with TemporaryDirectory(prefix='.reserve-', dir=attempts) as temporary:
@@ -1701,6 +1704,15 @@ def trusted_integration(run):
             atomic_json(run.directory / 'state.json', state)
             delivery_report(run, state)
             return state
+
+
+def advance_issue(run, review_file=None):
+    """Advance an approved mission to its next owner or reviewer boundary."""
+    state = submit_cloud_review(run, review_file) if review_file is not None else progress_issue(run)
+    if state['status'] != 'SCOPED_VERIFIED':
+        return state
+    # The existing integration lock protects both recovery and the no-retry check.
+    return trusted_integration(run, automatic=True)
 
 
 def python314_inventory_preflight(run, value, admission):
@@ -2430,6 +2442,8 @@ def main():
                     result = trusted_integration(run)
                 else:
                     result = run.status()
+        elif args.operation == 'resume':
+            result = advance_issue(run, args.review_file)
         elif args.operation == 'review-submit':
             require(args.review_file is not None, 'cloud_review_missing')
             result = submit_cloud_review(run, args.review_file)
