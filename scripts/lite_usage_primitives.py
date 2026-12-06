@@ -129,7 +129,10 @@ def interval_delta(start, end):
     """Subtract cumulative observations only within an ordered, continuous stream."""
     if not all(isinstance(item, dict) for item in (start, end)):
         return None
-    if not start.get('source_id') or start['source_id'] != end.get('source_id'):
+    source_id_start = start.get('source_id')
+    source_id_end = end.get('source_id')
+    if not isinstance(source_id_start, str) or not source_id_start or \
+       not isinstance(source_id_end, str) or source_id_start != source_id_end:
         return None
     if type(start.get('epoch')) is not int or start['epoch'] < 0 or type(end.get('epoch')) is not int:
         return None
@@ -141,12 +144,45 @@ def interval_delta(start, end):
     left, right = start.get('tokens'), end.get('tokens')
     if not isinstance(left, dict) or not isinstance(right, dict):
         return None
+    
+    def validate_counter(val):
+        if val is None:
+            return None
+        if isinstance(val, bool) or type(val) is not int or val < 0:
+            return None
+        return val
+
+    keys = ('input', 'cached_input', 'output', 'reasoning_output', 'cache_write_input')
+    values = [value for key in keys for value in (left.get(key), right.get(key))]
+    if any(value is not None and type(value) is not int for value in values):
+        return None
+    if any(value is not None and value < 0 for value in values):
+        return None
+
+    for observation in (left, right):
+        input_count, cached_input = observation.get('input'), observation.get('cached_input')
+        output_count, reasoning_output = observation.get('output'), observation.get('reasoning_output')
+        if input_count is not None and cached_input is not None and cached_input > input_count:
+            return None
+        if output_count is not None and reasoning_output is not None and reasoning_output > output_count:
+            return None
+
     deltas = []
-    for key in ('input', 'cached_input', 'output', 'reasoning_output', 'cache_write_input'):
-        a, b = left.get(key), right.get(key)
-        if any(value is not None and (type(value) is not int or value < 0) for value in (a, b)):
+    for key in keys:
+        a_raw, b_raw = left.get(key), right.get(key)
+        a, b = validate_counter(a_raw), validate_counter(b_raw)
+        
+        if a_raw is not None and a is None:
             return None
-        if a is not None and b is not None and b < a:
+        if b_raw is not None and b is None:
             return None
-        deltas.append(None if a is None or b is None else b - a)
+            
+        if a is not None and b is not None:
+            if b < a:
+                return None
+                
+            deltas.append(b - a)
+        else:
+            deltas.append(None)
+            
     return normalize_tokens(*deltas)
