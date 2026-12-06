@@ -88,6 +88,7 @@ class StandingMissionAuthorityTests(unittest.TestCase):
                 self.assertFalse(delivery.standing_mission_fits(
                     self.policy, candidate_discovery, candidate_proposal))
 
+    @unittest.skipIf(os.name == 'nt', 'owner terminal enrollment is Linux-only')
     def test_approved_linux_self_development_profile_enrolls_without_prompt(self):
         regression = 'test_issue6_discovery.ApprovedRegression.test_approved_behavior'
         test_root = Path(__file__).resolve().parent
