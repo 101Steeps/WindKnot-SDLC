@@ -575,7 +575,7 @@ def main():
             if command in ('run-status', 'resolve', 'reconcile-integration') and args.continuation_sha256 is not None:
                 arguments.extend(['--continuation-sha256', args.continuation_sha256])
             result = subprocess.run(arguments,
-                                    cwd=source, timeout=3600)
+                                    cwd=source, timeout=7500 if command == 'resume' else 3600)
             return result.returncode
         elif command == 'status':
             runtime.status(headless=args.headless)
