@@ -231,7 +231,7 @@ class IssueRun:
             value, fingerprint = capability(self.home, self.runtime)
             approval_hash = document(self.home / 'policy.json')[0].get('mission_approval_sha256')
         require(value.get('mission_id') == self.mission_id, 'mission_identity_changed')
-        if self.mission_id is not None:
+        if self.mission_id is not None or state.get('approval_sha256') is not None:
             require(state.get('approval_sha256') == approval_hash, 'mission_approval_changed')
         return value, fingerprint
 
@@ -302,6 +302,8 @@ class IssueRun:
                 if attempt:
                     require(value.get('integration_history_sha256') == digest(encode(integration_history(self))),
                             'integration_evidence_changed')
+        if self.historical and self.mission_id is None and value.get('approval_sha256') is None:
+            return {**value, 'approval_integrity': 'legacy_receipt_unverified'}
         return value
 
     def start(self):
@@ -398,11 +400,11 @@ def reconcile_integration(run, attempt_id, confirm):
         started, started_hash = document(location / 'started.json')
         require(started.get('attempt') == attempt_id and started.get('candidate_sha256') == state['candidate_sha256']
                 and started.get('commit') == state['commit'] and started.get('capability_sha256') == fingerprint
-                and not (location / 'finished.json').exists() and not (location / 'reconciled.json').exists(),
+                and not (location / 'reconciled.json').exists(),
                 'integration_attempt_changed')
         def observed():
             return {name: digest((location / name).read_bytes()) if (location / name).exists() else None
-                    for name in ('integration.stdout', 'integration.stderr')}
+                    for name in ('integration.stdout', 'integration.stderr', 'finished.json', 'integration.json')}
         decision = {'schema': 1, 'attempt': attempt_id, 'started_sha256': started_hash,
                     'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
                     'outputs': observed(), 'resolution': 'owner_authorized_retry'}
@@ -412,7 +414,7 @@ def reconcile_integration(run, attempt_id, confirm):
         _, fresh = capability(run.home, run.runtime)
         require(fresh == fingerprint and state_fingerprint(run) == decision['state_sha256']
                 and document(location / 'started.json')[1] == started_hash and observed() == decision['outputs']
-                and not (location / 'finished.json').exists() and not (location / 'reconciled.json').exists(),
+                and not (location / 'reconciled.json').exists(),
                 'integration_attempt_changed')
         with (location / 'reconciled.json').open('xb') as stream:
             stream.write(encode(decision) + b'\n')
@@ -465,6 +467,7 @@ def resolve_mission(run, resolution, confirm):
 def require_resolved(home, value, fingerprint):
     url = active_issue(home, value)
     run = IssueRun(home, url, value['runtime'], value.get('mission_id'), historical=True)
+    require((run.directory / 'resolution.json').is_file(), 'active_mission_unresolved')
     record, _ = document(run.directory / 'resolution.json')
     continuation = record.get('continuation')
     if continuation is not None:
@@ -1532,16 +1535,17 @@ def trusted_integration(run):
     """Run candidate tests with operator authority; this is not a sandbox."""
     with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy') as consumer_lock, \
             lock(run.directory / 'state.lock', 'issue_busy'):
-        state = run.status()
-        require(state['status'] == 'SCOPED_VERIFIED', 'scoped_candidate_required')
         value, fingerprint = capability(run.home, run.runtime)
         run.require_active(value)
+        state = run.status()
+        require(state['status'] == 'SCOPED_VERIFIED', 'scoped_candidate_required')
         profile = check_profile(value)
         require(profile['kind'] == 'python314-unittest-scoped', 'scoped_profile_required')
         require(sys.version_info[:2] == (3, 14), 'trusted_python314_required')
         source = Path(state['worktree'])
         attempts = consumer.safe(run.directory / 'integration-attempts')
         attempts.mkdir(parents=True, exist_ok=True)
+        completed = []
         for previous in attempts.iterdir():
             if previous.name.startswith('.reserve-') and previous.is_dir() and not link(previous):
                 continue
@@ -1553,19 +1557,54 @@ def trusted_integration(run):
             require(started.get('attempt') == previous.name and started.get('candidate_sha256') == state['candidate_sha256']
                     and started.get('commit') == state['commit'] and started.get('capability_sha256') == fingerprint,
                     'integration_attempt_changed')
-            if (previous / 'finished.json').exists():
+            if (previous / 'reconciled.json').exists():
+                reconciled, _ = document(previous / 'reconciled.json')
+                outputs = {name: digest((previous / name).read_bytes()) if (previous / name).exists() else None
+                           for name in ('integration.stdout', 'integration.stderr', 'finished.json', 'integration.json')}
+                if set(reconciled.get('outputs', {})) == {'integration.stdout', 'integration.stderr'}:
+                    outputs = {key: outputs[key] for key in reconciled['outputs']}
+                require(reconciled == {'schema': 1, 'attempt': previous.name, 'started_sha256': started_hash,
+                        'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
+                        'outputs': outputs, 'resolution': 'owner_authorized_retry'}, 'integration_attempt_changed')
+            else:
                 finished, _ = document(previous / 'finished.json')
                 require(finished.get('status') in ('pass', 'failed')
                         and digest((previous / 'integration.stdout').read_bytes()) == finished.get('stdout_sha256')
                         and digest((previous / 'integration.stderr').read_bytes()) == finished.get('stderr_sha256'),
                         'integration_attempt_changed')
-            else:
-                reconciled, _ = document(previous / 'reconciled.json')
-                outputs = {name: digest((previous / name).read_bytes()) if (previous / name).exists() else None
-                           for name in ('integration.stdout', 'integration.stderr')}
-                require(reconciled == {'schema': 1, 'attempt': previous.name, 'started_sha256': started_hash,
-                        'capability_sha256': fingerprint, 'state_sha256': state_fingerprint(run),
-                        'outputs': outputs, 'resolution': 'owner_authorized_retry'}, 'integration_attempt_changed')
+                if finished['status'] == 'pass':
+                    completed.append((previous, started, finished))
+        if completed:
+            require(len(completed) == 1, 'integration_interrupted_requires_resolution')
+            previous, started, finished = completed[0]
+            try:
+                evidence, evidence_hash = document(previous / 'integration.json')
+                require(started.get('state_sha256') == state_fingerprint(run)
+                        and started.get('tree') == state['expected_tree']
+                        and finished == {'status': 'pass', 'exit_code': 0,
+                                         'started_sha256': document(previous / 'started.json')[1],
+                                         'integration_sha256': evidence_hash,
+                                         'stdout_sha256': evidence['stdout_sha256'],
+                                         'stderr_sha256': evidence['stderr_sha256']}
+                        and evidence == {'status': 'pass', 'commit': state['commit'],
+                            'tree': state['expected_tree'], 'capability_sha256': fingerprint,
+                            'configuration_sha256': digest(consumer.encode(profile)),
+                            'driver_sha256': digest(TRUSTED_INTEGRATION_DRIVER.encode()),
+                            'python': sys.version, 'tests': len(profile['test_ids']),
+                            'allowed_skips': profile['allowed_skips'],
+                            'authority': 'trusted local operator; host Docker daemon accessible',
+                            'stdout_sha256': finished['stdout_sha256'],
+                            'stderr_sha256': finished['stderr_sha256']},
+                        'integration_interrupted_requires_resolution')
+                history_hash = digest(encode(integration_history(run)))
+            except (ValueError, OSError, KeyError, TypeError):
+                raise ValueError('integration_interrupted_requires_resolution') from None
+            state.update(status='READY_FOR_INTEGRATION', stage='integration_qualified',
+                         integration_attempt=previous.name, integration_history_sha256=history_hash,
+                         integration_sha256=evidence_hash)
+            atomic_json(run.directory / 'state.json', state)
+            delivery_report(run, state)
+            return state
         attempt_id = uuid4().hex
         attempt = attempts / attempt_id
         with TemporaryDirectory(prefix='.reserve-', dir=attempts) as temporary:
@@ -1573,7 +1612,8 @@ def trusted_integration(run):
             staging.mkdir(mode=0o700)
             atomic_json(staging / 'started.json', {'schema': 1, 'attempt': attempt_id,
                         'candidate_sha256': state['candidate_sha256'], 'commit': state['commit'],
-                        'capability_sha256': fingerprint,
+                        'capability_sha256': fingerprint, 'tree': state['expected_tree'],
+                        'state_sha256': state_fingerprint(run),
                         'time': datetime.now(timezone.utc).isoformat()})
             staging.rename(attempt)
         with TemporaryDirectory(prefix='windknot-integration-') as tmp:
@@ -1621,6 +1661,8 @@ def trusted_integration(run):
                         'stdout_sha256': digest(output), 'stderr_sha256': digest(errors)}
             atomic_json(attempt / 'integration.json', evidence)
             atomic_json(attempt / 'finished.json', {'status': 'pass', 'exit_code': 0,
+                        'started_sha256': document(attempt / 'started.json')[1],
+                        'integration_sha256': document(attempt / 'integration.json')[1],
                         'stdout_sha256': digest(output), 'stderr_sha256': digest(errors)})
             state.update(status='READY_FOR_INTEGRATION', stage='integration_qualified',
                          integration_attempt=attempt_id,
@@ -2323,7 +2365,8 @@ def main():
                 'resolve', 'reconcile-integration') else args.runtime
             run = IssueRun(args.home, args.url, mission_runtime, selected)
         if args.continuation_sha256 is not None:
-            require(args.operation in ('resolve', 'reconcile-integration') and run.mission_id is None,
+            require((args.operation in ('resolve', 'reconcile-integration') or historical)
+                    and run.mission_id is None,
                     'external_continuation_legacy_only')
             external_run(run, args.continuation_sha256)
         if args.operation == 'resolve':

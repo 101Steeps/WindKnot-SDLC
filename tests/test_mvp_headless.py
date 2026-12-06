@@ -378,7 +378,7 @@ class ManagedConsumerCliTests(unittest.TestCase):
                         'capability_sha256': first['capability_sha256'],
                         'approval_sha256': digest((sequence / 'state/enrollments' /
                             first['proposal_id'] / 'approval.json').read_bytes())})
-                    with self.assertRaises(FileNotFoundError):
+                    with self.assertRaisesRegex(ValueError, 'active_mission_unresolved'):
                         verification.approve_enrollment(sequence, 'candidate', second_draft, second,
                             lambda: (second_draft, second), lambda _: True)
                     with self.assertRaisesRegex(ValueError, 'mission_not_ready_for_acceptance'):
@@ -414,6 +414,12 @@ class ManagedConsumerCliTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'historical_approval_changed'):
                         historic.status()
                     approval.write_bytes(saved)
+                    changed = json.loads(saved)
+                    changed['operator']['name'] = 'tampered'
+                    atomic_json(approval, changed)
+                    with self.assertRaisesRegex(ValueError, 'mission_approval_changed'):
+                        historic.status()
+                    approval.write_bytes(saved)
                     atomic_json(private / 'consumer.json', {})
                     atomic_json(private / 'policy.json', [])
                     with self.assertRaisesRegex(ValueError, 'existing_consumer_approval_preserved'):
@@ -426,6 +432,22 @@ class ManagedConsumerCliTests(unittest.TestCase):
                     self.assertEqual(receipt['capability_sha256'], proposal['capability_sha256'])
                     approved, fingerprint = verification.capability(private, 'runtime')
                     self.assertEqual(fingerprint, proposal['capability_sha256'])
+                    legacy = verification.IssueRun(private, url, 'runtime', historical=True)
+                    legacy.directory.mkdir(parents=True)
+                    atomic_json(legacy.directory / 'state.json', {'url': url, 'runtime': 'runtime',
+                                'status': 'BLOCKED', 'capability_sha256': fingerprint})
+                    legacy_approval = private / 'state/enrollments' / proposal['proposal_id'] / 'approval.json'
+                    saved_legacy = legacy_approval.read_bytes()
+                    self.assertEqual(legacy.status()['approval_integrity'], 'legacy_receipt_unverified')
+                    changed = json.loads(saved_legacy)
+                    changed['operator']['name'] = 'tampered'
+                    atomic_json(legacy_approval, changed)
+                    self.assertEqual(legacy.status()['approval_integrity'], 'legacy_receipt_unverified')
+                    changed['capability']['baseline'] = '0' * 40
+                    atomic_json(legacy_approval, changed)
+                    with self.assertRaisesRegex(ValueError, 'historical_approval_changed'):
+                        legacy.status()
+                    legacy_approval.write_bytes(saved_legacy)
                     with verification.configuration(private, approved):
                         self.assertEqual(verification.admitted(url, approved)['baseline'], draft['baseline'])
                         with patch.object(verification.github, 'fetch_issue', return_value={'title': 'changed', 'body': 'B'}):

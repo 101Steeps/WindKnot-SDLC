@@ -462,6 +462,7 @@ def main():
         operation.add_argument('--install-root', type=Path)
         if command == 'run-status':
             operation.add_argument('--mission-id')
+            operation.add_argument('--continuation-sha256')
         if command == 'integrate':
             operation.add_argument('--execute-trusted-integration', action='store_true')
         if command == 'review-submit':
@@ -571,7 +572,7 @@ def main():
                 arguments.extend(['--resolution', args.resolution])
             if command == 'reconcile-integration':
                 arguments.extend(['--attempt-id', args.attempt_id])
-            if command in ('resolve', 'reconcile-integration') and args.continuation_sha256 is not None:
+            if command in ('run-status', 'resolve', 'reconcile-integration') and args.continuation_sha256 is not None:
                 arguments.extend(['--continuation-sha256', args.continuation_sha256])
             result = subprocess.run(arguments,
                                     cwd=source, timeout=3600)
