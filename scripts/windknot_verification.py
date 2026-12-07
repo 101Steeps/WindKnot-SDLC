@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -869,7 +870,7 @@ def ordinary_checks(task, receipt, value, baseline):
                    'checks': results}
 
 
-def repository_repair(task, receipt, verification, client):
+def repository_repair(task, receipt, verification, client, run_id=None, attempts_per_task=None):
     require(verification['candidate_sha256'] == receipt['candidate_sha256'],
             'repository_repair_evidence_changed')
     proof = {'candidate_sha256': receipt['candidate_sha256'], 'run_id': receipt['run_id'],
@@ -879,8 +880,13 @@ def repository_repair(task, receipt, verification, client):
     atomic_json(evidence, proof)
     registered = consumer.register_evidence(evidence)
     contract = task.policy('implementation', None)
+    if attempts_per_task is not None:
+        require(type(attempts_per_task) is int and attempts_per_task == 1,
+                'invalid_hybrid_local_budget')
+        contract['attempts_per_task'] = attempts_per_task
     contract['parent'] = {key: receipt[key] for key in ('run_id', 'candidate_sha256')}
-    run_id = task.proposal + '-repository-repair'
+    run_id = run_id or task.proposal + '-repository-repair'
+    task.last_run_id = run_id
     edit = contract['tasks'][0]
     edit.update(id=run_id, stage='executable_repair',
                 parent_task_id=receipt['tasks'][0]['id'],
@@ -897,6 +903,7 @@ def repository_repair(task, receipt, verification, client):
     require(repaired['status'] == 'static_candidate', 'repository_repair_failed')
     task.directory = task.directory / 'repository-repair-checks'
     task.directory.mkdir()
+    task.last_check_directory = str(task.directory)
     task.evaluate('repair', repaired)
     require(lite.resume(run_id)['execution'] == 'executable_pass', 'repository_repair_failed')
     return repaired
@@ -1822,6 +1829,9 @@ def _progress_issue_locked(run, implementation_client=None, reviewer_client=None
             if run.mission_id is not None:
                 state['approval_sha256'] = document(run.home / 'policy.json')[0]['mission_approval_sha256']
             atomic_json(run.directory / 'state.json', state)
+            task = None
+            receipt = None
+            verification = None
             try:
                 _, task = github.resolve(run.url)
                 require(isinstance(task, consumer.ConsumerTask), 'issue_not_admitted')
@@ -1937,8 +1947,263 @@ def _progress_issue_locked(run, implementation_client=None, reviewer_client=None
                     subprocess.SubprocessError) as exc:
                 reason = str(exc) if isinstance(exc, (ValueError, Blocked)) and str(exc).isidentifier() else 'issue_execution_failed'
                 state.update(status='BLOCKED', reason=reason)
+                if task is not None:
+                    try:
+                        parent_run = getattr(task, 'last_run_id', None)
+                        if parent_run is None:
+                            _, latest = task.current()
+                            parent_run = latest.get('run_id') if latest else None
+                        if parent_run:
+                            latest = lite.resume(parent_run)
+                            if latest.get('execution') == 'executable_fail':
+                                proof, _ = document(lite.STORE / parent_run / 'execution.json')
+                                checks_dir = getattr(task, 'last_check_directory', str(task.directory))
+                                state.update(proposal=task.proposal, hybrid_eligible=True,
+                                    hybrid_parent_run_id=parent_run,
+                                    hybrid_parent_candidate_sha256=latest['candidate_sha256'],
+                                    hybrid_failure_directory=checks_dir,
+                                    hybrid_failure={'candidate_sha256': latest['candidate_sha256'],
+                                        'exit_code': proof['exit_code'], 'selector_id': proof['selector_id'],
+                                        'driver_sha256': proof['driver_sha256'], 'image': proof['image'],
+                                        'stderr_sha256': proof['stderr_sha256'],
+                                        'execution': 'executable_fail',
+                                        'verification': verification if isinstance(verification, dict) else {}})
+                    except (ValueError, OSError, KeyError, TypeError):
+                        state['hybrid_eligible'] = False
             except Exception:
                 state.update(status='BLOCKED', reason='internal_failure')
+            atomic_json(run.directory / 'state.json', state)
+            return state
+
+
+def _hybrid_task(value, proposal_id, failure_directory):
+    _, task = github.resolve(active_issue_from_capability(value))
+    require(isinstance(task, consumer.ConsumerTask) and task.proposal == proposal_id,
+            'hybrid_admission_changed')
+    task.deterministic_tests = True
+    task.symbol_replacement = value['verification'].get('symbol_replacement') is True
+    task.engineer_digest = value['engineer_digest']
+    task.selector['comparison'] = 'type_sensitive'
+    task.directory = Path(failure_directory)
+    return task
+
+
+def active_issue_from_capability(value):
+    registry, _ = document(value['registries']['github']['path'])
+    entries = [(identity, number) for identity, entry in registry['repositories'].items()
+               for number in entry['issues']]
+    require(len(entries) == 1 and entries[0][1].isdigit(), 'active_issue_ambiguous')
+    return github.canonical_issue_url(entries[0][0], int(entries[0][1]))
+
+
+def prepare_hybrid_handoff(run):
+    """Prepare a one-candidate, one-handoff package without invoking Codex."""
+    from lite_hybrid import prepare
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(run.directory / 'state.lock', 'issue_busy'):
+        value, fingerprint = capability(run.home, run.runtime)
+        run.require_active(value)
+        state, state_hash = document(run.directory / 'state.json')
+        require(state.get('status') == 'BLOCKED' and state.get('hybrid_eligible') is True
+                and state.get('hybrid_parent_run_id') and state.get('hybrid_parent_candidate_sha256')
+                and state.get('capability_sha256') == fingerprint, 'hybrid_mission_not_eligible')
+        if state.get('hybrid_request_sha256'):
+            from lite_hybrid import validate_package
+            existing, _ = document(run.directory / 'hybrid-handoff.json')
+            require(existing.get('request_sha256') == state['hybrid_request_sha256']
+                    and existing.get('capability_sha256') == fingerprint, 'hybrid_request_changed')
+            package = validate_package(existing['request_sha256'])
+            return {'status': 'HANDOFF_PREPARED', 'authority': 'none',
+                    'request_sha256': existing['request_sha256'], 'package': package}
+        with configuration(run.home, value):
+            require(admitted(run.url, value) == state['admission'], 'hybrid_admission_changed')
+            require(state['hybrid_failure'].get('candidate_sha256') == state['hybrid_parent_candidate_sha256'],
+                    'hybrid_parent_changed')
+            owner, _ = document(run.home / 'policy.json')
+            authority = {'mission_id': value['mission_id'], 'capability_sha256': fingerprint,
+                         'approval_sha256': owner['mission_approval_sha256'],
+                         'standing_policy_sha256': owner.get('standing_policy_sha256')}
+            task = _hybrid_task(value, state['proposal'], state['hybrid_failure_directory'])
+            result = prepare(state['hybrid_parent_run_id'], authority, state['hybrid_failure'],
+                             task.directory, task.selector['compatibility'])
+            path = consumer.safe(run.directory / 'hybrid-handoff.json')
+            record = {'request_sha256': result['request_sha256'],
+                      'request_path': result['package_path'], 'state_sha256': state_hash,
+                      'capability_sha256': fingerprint}
+            raw = encode(record) + b'\n'
+            if path.exists():
+                require(path.read_bytes() == raw, 'hybrid_request_conflict')
+            else:
+                consumer.save_new(path, raw)
+            origin = consumer.safe(run.directory / 'hybrid-origin-state.json')
+            origin_raw = encode(state) + b'\n'
+            if origin.exists():
+                require(origin.read_bytes() == origin_raw, 'hybrid_request_conflict')
+            else:
+                consumer.save_new(origin, origin_raw)
+            state.update(hybrid_request_sha256=result['request_sha256'],
+                         hybrid_request_path=str(path), hybrid_request_state_sha256=state_hash)
+            atomic_json(run.directory / 'state.json', state)
+            return {'status': 'HANDOFF_PREPARED', 'authority': 'none',
+                    'request_sha256': result['request_sha256'], 'package': result['package']}
+
+
+def continue_hybrid(run, request_sha256, intervention_path, confirm=None,
+                    implementation_client=None, reviewer_client=None):
+    """Validate, explicitly approve, apply and reverify one Codex intervention."""
+    from lite_hybrid import (approve as approve_handoff, run_intervention,
+                             validate_package, validate_response)
+    confirm = confirm or interactive_confirmation
+    started = time.monotonic()
+    with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
+            lock(run.directory / 'state.lock', 'issue_busy'):
+        value, fingerprint = capability(run.home, run.runtime)
+        run.require_active(value)
+        state, state_hash = document(run.directory / 'state.json')
+        resuming = state.get('status') == 'HYBRID_APPLYING'
+        require(state.get('status') in {'BLOCKED', 'HYBRID_APPLYING'}
+                and state.get('hybrid_eligible') is True
+                and state.get('hybrid_request_sha256') == request_sha256
+                and state.get('capability_sha256') == fingerprint
+                and state.get('hybrid_parent_candidate_sha256'), 'hybrid_mission_not_eligible')
+        handoff_record, _ = document(run.directory / 'hybrid-handoff.json')
+        require(handoff_record == {'request_sha256': request_sha256,
+                    'request_path': handoff_record.get('request_path'),
+                    'state_sha256': state.get('hybrid_request_state_sha256'),
+                    'capability_sha256': fingerprint}, 'hybrid_request_changed')
+        origin_raw = consumer.safe(run.directory / 'hybrid-origin-state.json').read_bytes()
+        origin_state = lite.strict_json(origin_raw.decode('utf-8'))
+        require(digest(origin_raw) == handoff_record['state_sha256']
+                and origin_state.get('status') == 'BLOCKED'
+                and origin_state.get('hybrid_parent_candidate_sha256') == state['hybrid_parent_candidate_sha256'],
+                'hybrid_parent_state_changed')
+        if not resuming:
+            original_state = {key: item for key, item in state.items() if key not in {
+                'hybrid_request_sha256', 'hybrid_request_path', 'hybrid_request_state_sha256'}}
+            require(digest(encode(original_state) + b'\n') == handoff_record['state_sha256'],
+                    'hybrid_parent_state_changed')
+        package = validate_package(request_sha256)
+        owner, _ = document(run.home / 'policy.json')
+        require(package['authority'] == {'mission_id': value['mission_id'],
+                'capability_sha256': fingerprint,
+                'approval_sha256': owner['mission_approval_sha256'],
+                'standing_policy_sha256': owner.get('standing_policy_sha256')}
+                and package['parent']['run_id'] == state['hybrid_parent_run_id']
+                and package['parent']['candidate_sha256'] == state['hybrid_parent_candidate_sha256'],
+                'hybrid_authority_changed')
+        with configuration(run.home, value):
+            admission = admitted(run.url, value)
+            require(admission == state['admission'], 'hybrid_admission_changed')
+            task = _hybrid_task(value, state['proposal'], state['hybrid_failure_directory'])
+            focused = validate_response(request_sha256, intervention_path)
+            require(focused['intervention_sha256'] == lite.sha(Path(intervention_path).read_bytes()),
+                    'hybrid_intervention_changed')
+            from lite_hybrid import _approval_path, _read, validate_approval
+            saved_approval = _approval_path(request_sha256)
+            if saved_approval.exists():
+                approval_raw = _read(saved_approval, 16384)
+                approval = lite.strict_json(approval_raw.decode('utf-8'))
+                if resuming:
+                    require(approval.get('approval_sha256') == state.get('hybrid_approval_sha256')
+                            and focused['intervention_sha256'] == state.get('hybrid_intervention_sha256'),
+                            'hybrid_approval_changed')
+                validate_approval(request_sha256, approval, focused['intervention_sha256'])
+            else:
+                require(not resuming, 'hybrid_approval_missing')
+                approval = approve_handoff(request_sha256, intervention_path, confirm)
+            # A policy revocation or mission replacement after the prompt denies
+            # application; the already recorded approval remains inert evidence.
+            fresh, current = capability(run.home, run.runtime)
+            require(current == fingerprint and fresh == value and state_fingerprint(run) == state_hash
+                    and admitted(run.url, value) == admission, 'hybrid_authority_changed')
+            continuation_id = package['continuation_task_id']
+            attempt = consumer.safe(run.directory / 'hybrid-attempts' / request_sha256[:32])
+            attempt.mkdir(parents=True, exist_ok=True)
+            contract_path = consumer.safe(attempt / 'continuation-contract.json')
+            state.update(status='HYBRID_APPLYING', stage='hybrid',
+                         hybrid_approval_sha256=approval['approval_sha256'],
+                         hybrid_intervention_sha256=focused['intervention_sha256'],
+                         hybrid_run_id=continuation_id,
+                         hybrid_started_at_utc=datetime.now(timezone.utc).isoformat())
+            atomic_json(run.directory / 'state.json', state)
+            candidate_path = lite.STORE / continuation_id
+            if candidate_path.exists():
+                require((candidate_path / 'results.json').is_file()
+                        and (candidate_path / 'candidate.patch').is_file(),
+                        'hybrid_interrupted_effect_unknown')
+                receipt = lite.resume(continuation_id)
+            else:
+                require(not resuming, 'hybrid_interrupted_effect_unknown')
+                receipt = run_intervention(state['hybrid_parent_run_id'], request_sha256,
+                    intervention_path, approval, continuation_id, task.directory, contract_path)
+            require(receipt['status'] == 'static_candidate', 'hybrid_intervention_not_applied')
+            checks = consumer.safe(attempt / 'focused-checks')
+            checks.mkdir(exist_ok=True)
+            task.directory = checks
+            task.evaluate('repair', receipt)
+            receipt = lite.resume(continuation_id)
+            files, verification = ordinary_checks(task, receipt, value, admission['baseline'])
+            local_run_id = None
+            if 'failure' in verification:
+                local_run_id = state['proposal'][:40] + '-hybrid-local-01'
+                local_attempt = lite.STORE / local_run_id
+                if local_attempt.exists():
+                    state.update(status='HYBRID_INTERRUPTED', hybrid_eligible=False,
+                                 reason='hybrid_local_effect_unknown')
+                    atomic_json(run.directory / 'state.json', state)
+                    raise ValueError('hybrid_local_effect_unknown')
+                try:
+                    receipt = repository_repair(task, receipt, verification,
+                        implementation_client or lite.Ollama(expected_digest=value['engineer_digest']),
+                        run_id=local_run_id, attempts_per_task=1)
+                except Exception:
+                    state.update(status='HYBRID_INTERRUPTED', hybrid_eligible=False,
+                                 reason='hybrid_local_effect_unknown')
+                    atomic_json(run.directory / 'state.json', state)
+                    raise
+                files, verification = ordinary_checks(task, receipt, value, admission['baseline'])
+                require('failure' not in verification, 'hybrid_local_followup_failed')
+            if value['review'].get('kind') == 'cloud':
+                request = cloud_review_request(run, task, receipt, verification, admission, fingerprint)
+                require(len(encode(request)) + 1 <= 65536, 'cloud_review_request_too_large')
+                path = consumer.safe(run.directory / 'cloud-review-request.json')
+                require(not path.exists(), 'cloud_review_request_exists')
+                atomic_json(path, request)
+                state.update(status='AWAITING_CLOUD_REVIEW', stage='review',
+                    candidate_sha256=receipt['candidate_sha256'], verification=verification,
+                    provenance_run=receipt['run_id'], cloud_request_sha256=digest(path.read_bytes()),
+                    cloud_review_request=str(path), hybrid_local_resume_run_id=local_run_id)
+                atomic_json(run.directory / 'state.json', state)
+                return state
+            _, fresh = capability(run.home, run.runtime)
+            require(fresh == fingerprint, 'hybrid_authority_changed')
+            verdict, usage = review_candidate(task, receipt, verification, value, reviewer_client)
+            atomic_json(consumer.safe(run.directory / 'hybrid-review.json'),
+                        {'verdict': verdict, 'usage': usage, 'candidate_sha256': receipt['candidate_sha256']})
+            require(verdict['verdict'] == 'accept'
+                    and verdict['candidate_sha256'] == receipt['candidate_sha256'],
+                    'hybrid_independent_review_rejected')
+            state.update(candidate_sha256=receipt['candidate_sha256'], verification=verification,
+                review=verdict, review_record='hybrid-review.json',
+                review_evidence_sha256=digest((run.directory / 'hybrid-review.json').read_bytes()),
+                provenance_run=receipt['run_id'], engineering_calls=receipt['consumed_calls'],
+                reserved_generation=receipt['reserved_generation'],
+                hybrid_handoff={'request_sha256': request_sha256,
+                    'approval_sha256': approval['approval_sha256'],
+                    'intervention_sha256': focused['intervention_sha256'],
+                    'candidate_sha256': receipt['candidate_sha256'],
+                    'codex_input_tokens': None, 'codex_output_tokens': None,
+                    'codex_usage': 'unavailable', 'local_followup_run_id': local_run_id,
+                    'elapsed_seconds': round(time.monotonic() - started, 3)})
+            _, fresh = capability(run.home, run.runtime)
+            require(fresh == fingerprint and admitted(run.url, value) == admission,
+                    'hybrid_authority_changed')
+            state['stage'] = 'commit'
+            commit = materialize_and_commit(task, receipt, files, run, value, state)
+            status = ('SCOPED_VERIFIED' if value['verification']['kind'] == 'python314-unittest-scoped'
+                      else 'READY_FOR_INTEGRATION')
+            state.update(status=status, stage='delivered', commit=commit)
+            delivery_report(run, state)
             atomic_json(run.directory / 'state.json', state)
             return state
 
@@ -2566,7 +2831,7 @@ def proposed_scope(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('operation', choices=('run', 'run-status', 'resume', 'integrate', 'review-submit', 'resolve', 'reconcile-integration', 'diagnose', 'standing-policy-approve', 'enroll-propose', 'enroll-approve',
+    parser.add_argument('operation', choices=('run', 'run-status', 'resume', 'integrate', 'review-submit', 'resolve', 'reconcile-integration', 'hybrid-prepare', 'hybrid-continue', 'diagnose', 'standing-policy-approve', 'enroll-propose', 'enroll-approve',
                                               'external-propose', 'external-approve', 'external-resume', 'external-status', 'external-integrate'))
     parser.add_argument('url', nargs='?')
     parser.add_argument('--home', type=Path, required=True)
@@ -2596,6 +2861,8 @@ def main():
     parser.add_argument('--delivery-commit')
     parser.add_argument('--review-report', type=Path)
     parser.add_argument('--proposal-sha256')
+    parser.add_argument('--request-sha256')
+    parser.add_argument('--intervention', type=Path)
     for flag in ('scope-source', 'scope-symbol', 'scope-test', 'requirement',
                  'test-requirement', 'regression-args', 'regression-baseline',
                  'regression-expected', 'compatibility'):
@@ -2673,6 +2940,17 @@ def main():
                     and run.mission_id is None,
                     'external_continuation_legacy_only')
             external_run(run, args.continuation_sha256)
+        if args.operation == 'hybrid-prepare':
+            result = prepare_hybrid_handoff(run)
+            print(json.dumps(result, allow_nan=False))
+            return 0
+        if args.operation == 'hybrid-continue':
+            require(args.request_sha256 is not None and args.intervention is not None,
+                    'hybrid_inputs_missing')
+            result = continue_hybrid(run, args.request_sha256, args.intervention)
+            print(json.dumps({key: item for key, item in result.items() if key != 'worktree'}, allow_nan=False))
+            return 0 if result['status'] in ('AWAITING_CLOUD_REVIEW', 'SCOPED_VERIFIED',
+                                              'READY_FOR_INTEGRATION') else 1
         if args.operation == 'resolve':
             result = resolve_mission(run, args.resolution, interactive_confirmation)
             print(json.dumps({'status': 'resolved', 'resolution': result['resolution']}))
@@ -2716,7 +2994,8 @@ def main():
             result = run.status() if args.operation == 'run-status' else progress_issue(run)
         # An admitted plan is never reported as delivered.
         print(json.dumps({key: item for key, item in result.items() if key != 'worktree'}, allow_nan=False))
-        return 0 if result['status'] in ('AWAITING_CLOUD_REVIEW', 'SCOPED_VERIFIED', 'READY_FOR_INTEGRATION') else 1
+        return 0 if result['status'] in ('HANDOFF_PREPARED', 'AWAITING_CLOUD_REVIEW',
+                                         'SCOPED_VERIFIED', 'READY_FOR_INTEGRATION') else 1
     except KeyboardInterrupt:
         print(json.dumps({'status': 'interrupted', 'reason': 'effect_requires_reconciliation'}))
         return 130
