@@ -240,6 +240,8 @@ class ConsumerTask:
         return preview
 
     def start(self, phase, parent):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.baseline_red_preflight()
         policy = self.policy(phase, parent)
         run = self.run_id(phase)
         path = safe(self.directory / (run + '.json'))
@@ -271,6 +273,96 @@ class ConsumerTask:
         if client is None and expected is not None:
             client = lite.Ollama(expected_digest=expected)
         lite.run(path, run, client)
+
+    def baseline_red_preflight(self):
+        """Prove the approved literal regression fails on its pinned baseline before dispatch."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        require(not self.git_selector, 'trusted_baseline_regression_unavailable')
+        regression = self.selector.get('regression')
+        require(isinstance(regression, dict) and {'args', 'baseline', 'expected'} <= regression.keys()
+                and regression['baseline'] != regression['expected'],
+                'trusted_baseline_regression_unavailable')
+        regression_bytes = literal_regression(self.selector)
+        vet_regression(regression_bytes, self.selector)
+        inputs = read_inputs(self.policy('implementation', None))
+        files = {path: data for path, data in inputs.items() if data is not None}
+        files[self.spec['test']] = regression_bytes
+        runtime_dependencies = {}
+        if self.local_policy:
+            from lite_profiles import scoped_path
+            for path, expected in self.runtime_dependencies.items():
+                require(path not in files, 'runtime_dependency_scope_conflict')
+                with scoped_path(self.root, path).open('rb') as stream:
+                    dependency = stream.read(4 * 1024 * 1024 + 1)
+                require(len(dependency) <= 4 * 1024 * 1024 and lite.sha(dependency) == expected,
+                        'runtime_dependency_changed')
+                files[path] = dependency
+                runtime_dependencies[path] = expected
+        # Baseline evidence must come from the trusted literal evaluator, which
+        # invokes the admitted target in an isolated child. The legacy catalog
+        # evaluator imports candidate code beside unittest and can therefore
+        # let target code spoof the expected failure through monkeypatching.
+        evaluator = self.driver if self.local_policy else safe(
+            lite.ROOT / 'scripts/lite_literal_acceptance.py').read_bytes()
+        legacy_checks = self.literal_dependency if self.local_policy else safe(DRIVER).read_bytes()
+        files['_check_consumer.py'] = evaluator
+        files['_selector.json'] = encode(self.selector)
+        files['_lite_legacy_checks.py'] = legacy_checks
+        if 'registry_fixtures' in self.selector:
+            from lite_literal_acceptance import registry_fixture_files
+            files.update(registry_fixture_files(self.selector['registry_fixtures']))
+        baseline_inventory = {path: lite.sha(data) for path, data in inputs.items() if data is not None}
+        binding = {
+            'schema': 1, 'kind': 'trusted_baseline_red_preflight',
+            'proposal': self.proposal, 'admission_sha256': self.binding,
+            'scope_sha256': lite.sha(encode(self.spec)),
+            'baseline_inventory': baseline_inventory,
+            'regression_sha256': lite.sha(regression_bytes),
+            'selector_sha256': lite.sha(encode(self.selector)),
+            'runtime_dependencies': runtime_dependencies,
+            'snapshot_inventory': {path: lite.sha(data) for path, data in files.items()},
+            'driver_sha256': lite.sha(evaluator), 'legacy_checks_sha256': lite.sha(legacy_checks),
+            'image': self.image,
+        }
+        proof_path = safe(self.directory / 'baseline-red.acceptance.json')
+        if not proof_path.exists():
+            with TemporaryDirectory(dir=self.directory) as temporary:
+                target = Path(temporary) / 'snapshot'
+                snapshot(target, files)
+                outcome, stdout, stderr = offline(target, 'red', self.image, isolated=True)
+            save_log(self.directory, 'baseline-red', 'stdout', stdout)
+            save_log(self.directory, 'baseline-red', 'stderr', stderr)
+            save_new(proof_path, encode({**binding, 'exit_code': outcome,
+                                        'stdout_sha256': lite.sha(stdout),
+                                        'stderr_sha256': lite.sha(stderr)}))
+        proof = read_json(proof_path)
+        require(set(proof) == set(binding) | {'exit_code', 'stdout_sha256', 'stderr_sha256'}
+                and all(proof[key] == value for key, value in binding.items())
+                and type(proof['exit_code']) is int and proof['exit_code'] == 1,
+                'baseline_red_preflight_changed')
+        logs = {}
+        for stream in ('stdout', 'stderr'):
+            digest = proof[stream + '_sha256']
+            require(re.fullmatch(r'[a-f0-9]{64}', digest), 'baseline_red_preflight_changed')
+            logs[stream] = safe(self.directory / f'baseline-red.{digest}.{stream}.txt').read_bytes()
+            require(lite.sha(logs[stream]) == digest, 'baseline_red_preflight_changed')
+        test_path = ('/work/' + self.spec['test']).encode('utf-8')
+        test_lines = [index for index, line in enumerate(regression_bytes.splitlines(), 1)
+                      if line.startswith(b'        self.assertEqual(')]
+        require(len(test_lines) == 1, 'trusted_baseline_regression_unavailable')
+        test_line = str(test_lines[0]).encode('ascii')
+        stderr = logs['stderr']
+        work_frames = re.findall(rb'^  File "(/work/[^"\r\n]+)", line [0-9]+, in [^\r\n]+$',
+                                 stderr, re.M)
+        require(re.search(rb'^regression=expected_assertion_failure\r?$', logs['stdout'], re.M)
+                and re.search(rb'^python=3\.11\.\d+ child_egress=denied\r?$', logs['stdout'], re.M)
+                and re.search(rb'^FAIL: test_approved_behavior '
+                              rb'\(lite_regression\.ApprovedRegression\.test_approved_behavior\)\r?$',
+                              stderr, re.M)
+                and re.search(rb'^  File "' + re.escape(test_path) + rb'", line ' + test_line
+                              + rb', in test_approved_behavior\r?$', stderr, re.M)
+                and re.search(rb'^AssertionError: .+\r?$', stderr, re.M)
+                and work_frames == [test_path], 'baseline_red_preflight_failed')
 
     def evaluate(self, phase, receipt, red=False, *, record=True):
         name = 'red' if red else ('check' if phase == 'tests' else phase)

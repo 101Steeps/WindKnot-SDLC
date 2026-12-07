@@ -167,6 +167,84 @@ class ConsumerRouting(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'regression_not_admitted'):
                 consumer.vet_regression(invalid, selector)
 
+    def test_approved_baseline_red_precedes_model_dispatch(self):
+        task = consumer.ConsumerTask('one--fix')
+        events = []
+        stdout = b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n'
+        stderr = (b'FAIL: test_approved_behavior '
+                  b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+                  b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+                  b'AssertionError: 10 != 11\n')
+        def verify(snapshot, mode, image, *args, **kwargs):
+            events.append(('verify', mode, kwargs))
+            selector = json.loads((snapshot / '_selector.json').read_bytes())
+            self.assertEqual(selector, task.selector)
+            self.assertEqual((snapshot / 'module.py').read_bytes(), b'def value():\n    return 10\n')
+            self.assertEqual((snapshot / task.spec['test']).read_bytes(),
+                             consumer.literal_regression(task.selector))
+            self.assertEqual((snapshot / '_check_consumer.py').read_bytes(),
+                             (consumer.lite.ROOT / 'scripts/lite_literal_acceptance.py').read_bytes())
+            self.assertEqual((snapshot / '_lite_legacy_checks.py').read_bytes(),
+                             (consumer.lite.ROOT / 'fixtures/lite-qualification/check_consumer.py').read_bytes())
+            return 1, stdout, stderr
+        with patch.object(consumer, 'offline', side_effect=verify), patch.object(lite, 'run') as run:
+            task.start('implementation', None)
+        self.assertEqual([event[0] for event in events], ['verify'])
+        self.assertTrue(events[0][2]['isolated'])
+        run.assert_called_once()
+        proof = json.loads((task.directory / 'baseline-red.acceptance.json').read_bytes())
+        self.assertEqual(proof['regression_sha256'], lite.sha(consumer.literal_regression(task.selector)))
+        self.assertEqual(proof['scope_sha256'], lite.sha(consumer.encode(task.spec)))
+        self.assertEqual(proof['exit_code'], 1)
+        self.assertEqual(proof['driver_sha256'], lite.sha(
+            (lite.ROOT / 'scripts/lite_literal_acceptance.py').read_bytes()))
+
+    def test_unproven_baseline_red_blocks_dispatch(self):
+        task = consumer.ConsumerTask('one--fix')
+        bad_outputs = [
+            (2, b'python=3.11.8 child_egress=denied\n', b'import failed\n'),
+            (1, b'python=3.11.8 child_egress=denied\n', b'wrong assertion\n'),
+            (1, b'regression=expected_assertion_failure\n', b'network was available\n'),
+            (1, b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n',
+             b'AssertionError: fixture setup failed\n'),
+            (1, b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n',
+             b'FAIL: test_other (lite_regression.Other.test_other)\n'
+             b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+             b'AssertionError: 10 != 11\n'),
+            (1, b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n',
+             b'FAIL: test_approved_behavior '
+             b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+             b'  File "/work/module.py", line 1, in value\n'
+             b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+             b'AssertionError: 10 != 11\n'),
+        ]
+        for output in bad_outputs:
+            task = consumer.ConsumerTask('one--fix')
+            with self.subTest(exit_code=output[0], stdout=output[1]), \
+                    patch.object(consumer, 'offline', return_value=output), patch.object(lite, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'baseline_red_preflight'):
+                    task.start('implementation', None)
+                run.assert_not_called()
+
+    def test_changed_baseline_red_evidence_blocks_later_dispatch(self):
+        task = consumer.ConsumerTask('one--fix')
+        stdout = b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n'
+        stderr = (b'FAIL: test_approved_behavior '
+                  b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+                  b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+                  b'AssertionError: 10 != 11\n')
+        with patch.object(consumer, 'offline', return_value=(1, stdout, stderr)):
+            task.baseline_red_preflight()
+        path = task.directory / 'baseline-red.acceptance.json'
+        proof = json.loads(path.read_bytes())
+        proof['regression_sha256'] = '0' * 64
+        path.write_bytes(consumer.encode(proof))
+        with patch.object(consumer, 'offline') as offline, patch.object(lite, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'baseline_red_preflight_changed'):
+                task.start('implementation', None)
+        offline.assert_not_called()
+        run.assert_not_called()
+
     def test_verification_failure_feedback_is_case_specific_and_admitted(self):
         selector = consumer.ConsumerTask('one--fix').selector
         diagnostic = (b'AssertionError: case_failure={"actual":10,"args":[],"expected":11}\n')
