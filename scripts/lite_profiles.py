@@ -9,6 +9,7 @@ import textwrap
 import time
 
 import lite_mission as core
+from windknot_store import encode
 
 
 PROFILES = {'bounded_functional', 'test_only', 'bounded_multi_file'}
@@ -274,6 +275,17 @@ def validate_tasks(policy):
                 require(task.get('cloud_implementation_authorised') is True and
                         registration['reason'] and IDENTIFIER.fullmatch(registration['budget_ref']) and
                         re.fullmatch(r'[A-Za-z0-9_.:-]{1,80}', registration['model']))
+                if 'handoff_sha256' in registration:
+                    require(HASH.fullmatch(registration['handoff_sha256'])
+                            and HASH.fullmatch(registration.get('approval_sha256', ''))
+                            and isinstance(task.get('hybrid_handoff'), dict)
+                            and registration['handoff_sha256'] == task['hybrid_handoff'].get('request_sha256')
+                            and registration['approval_sha256'] == task['hybrid_handoff'].get('approval_sha256')
+                            and task['stage'] == 'executable_repair'
+                            and policy.get('attempts_per_task') == 1,
+                            'invalid_hybrid_handoff')
+                else:
+                    require('hybrid_handoff' not in task, 'invalid_hybrid_handoff')
             if registration['origin'] == 'reused_artifact':
                 require(HASH.fullmatch(registration['original_artifact_sha256']) and
                         registration.get('original_origin') in {'local_model', 'cloud_model', 'human', 'unknown'})
@@ -282,7 +294,10 @@ def validate_tasks(policy):
                 core.scan('contract.json', json.dumps(task[field], ensure_ascii=False).encode())
         scopes = task['allowed_edits']
         if 'symbol_replacement' in task:
-            require(task['symbol_replacement'] is True and task['route'] == 'local_model'
+            require(task['symbol_replacement'] is True and (task['route'] == 'local_model'
+                    or (task['route'] == 'registered_proposal'
+                        and isinstance(task.get('hybrid_handoff'), dict)
+                        and task.get('stage') == 'executable_repair'))
                     and task['profile'] == 'bounded_functional' and len(scopes) == 1
                     and all(scope['role'] == 'production' and scope['operation'] == 'modify'
                             and len(scope.get('symbols', [])) == 1 and not scope.get('correction')
@@ -383,7 +398,108 @@ def repair_parent(policy, seen, root_override=None):
                     and evidence['exit_code'] == reference['exit_code']
                     and evidence['selector_id'] == reference['selector_id']
                     and evidence['run_id'] == run_id, 'unbound_repair_evidence')
+        handoff = task.get('hybrid_handoff')
+        if handoff is not None:
+            _validate_hybrid_handoff(task, receipt, ref, handoff)
     return receipt, files
+
+
+def _validate_hybrid_handoff(task, parent, parent_ref, handoff):
+    """Recheck the immutable owner-approved Codex handoff during every replay."""
+    fields = {'request_sha256', 'approval_sha256', 'intervention_sha256',
+              'parent_run_id', 'parent_candidate_sha256', 'mission_id', 'capability_sha256'}
+    require(isinstance(handoff, dict) and set(handoff) == fields
+            and HASH.fullmatch(handoff['request_sha256'])
+            and HASH.fullmatch(handoff['approval_sha256'])
+            and HASH.fullmatch(handoff['intervention_sha256'])
+            and handoff['parent_run_id'] == parent['run_id']
+            and handoff['parent_candidate_sha256'] == parent['candidate_sha256']
+            and handoff['parent_candidate_sha256'] == parent_ref['candidate_sha256']
+            and isinstance(handoff['mission_id'], str) and handoff['mission_id']
+            and HASH.fullmatch(handoff['capability_sha256']), 'hybrid_approval_changed')
+    require(task.get('route') == 'registered_proposal'
+            and task.get('stage') == 'executable_repair'
+            and task.get('cloud_implementation_authorised') is True, 'hybrid_authority_missing')
+    registration = task.get('registration', {})
+    require(registration.get('origin') == 'cloud_model'
+            and registration.get('handoff_sha256') == handoff['request_sha256']
+            and registration.get('approval_sha256') == handoff['approval_sha256']
+            and registration.get('proposal_sha256') == handoff['intervention_sha256'],
+            'hybrid_approval_changed')
+    location = core.STORE / '_hybrid' / handoff['request_sha256']
+    request_path = location / 'request.json'
+    approval_path = location / 'approval.json'
+    require(not link(location) and not link(request_path) and not link(approval_path)
+            and request_path.is_file() and approval_path.is_file(), 'hybrid_approval_missing')
+    request_raw, approval_raw = request_path.read_bytes(), approval_path.read_bytes()
+    require(len(request_raw) <= 65536 and len(approval_raw) <= 16384
+            and digest(request_raw) == handoff['request_sha256'], 'hybrid_request_changed')
+    request, approval = core.strict_json(request_raw.decode()), core.strict_json(approval_raw.decode())
+    require(isinstance(request, dict) and request.get('schema') == 1
+            and request.get('kind') == 'windknot_codex_handoff'
+            and request.get('parent', {}).get('run_id') == parent['run_id']
+            and request.get('parent', {}).get('candidate_sha256') == parent['candidate_sha256']
+            and request.get('mission_id') == parent['mission_id']
+            and request.get('authority', {}).get('mission_id') == handoff['mission_id']
+            and request.get('authority', {}).get('capability_sha256') == handoff['capability_sha256'],
+            'hybrid_request_changed')
+    require(isinstance(approval, dict) and approval.get('schema') == 1
+            and approval.get('kind') == 'interactive_owner_approval'
+            and approval.get('request_sha256') == handoff['request_sha256']
+            and approval.get('candidate_sha256') == parent['candidate_sha256']
+            and approval.get('intervention_sha256') == handoff['intervention_sha256']
+            and approval.get('mission_id') == handoff['mission_id']
+            and approval.get('capability_sha256') == handoff['capability_sha256']
+            and approval.get('approval_sha256') == handoff['approval_sha256']
+            and approval.get('approval_sha256') == digest(encode({key: value for key, value in approval.items()
+                if key not in {'approval_sha256', 'operator', 'time'}}) + b'\n')
+            and approval.get('budget') == request.get('budget')
+            and isinstance(approval.get('operator'), dict)
+            and type(approval['operator'].get('uid')) is int
+            and isinstance(approval['operator'].get('name'), str)
+            and isinstance(approval.get('time'), str), 'hybrid_approval_changed')
+    try:
+        execution = core.strict_json((core.STORE / parent['run_id'] / 'execution.json').read_text())
+    except (OSError, ValueError):
+        raise ValueError('hybrid_parent_not_failed') from None
+    require(execution.get('candidate_sha256') == parent['candidate_sha256']
+            and type(execution.get('exit_code')) is int and execution['exit_code'] > 0,
+            'hybrid_parent_not_failed')
+
+
+def candidate_lineage(run_id, seen=None):
+    """Return prior sealed candidate hashes to reject unchanged/repeated states."""
+    seen = set() if seen is None else set(seen)
+    require(IDENTIFIER.fullmatch(run_id) and run_id not in seen and len(seen) < 8,
+            'candidate_lineage_invalid')
+    seen.add(run_id)
+    directory = core.STORE / run_id
+    policy = core.strict_json((directory / 'mission.json').read_text(encoding='utf-8'))
+    receipt = core.strict_json((directory / 'results.json').read_text(encoding='utf-8'))
+    require(receipt.get('run_id') == run_id and receipt.get('policy_sha256') == digest(
+        (directory / 'mission.json').read_bytes()), 'candidate_lineage_invalid')
+    hashes = []
+    parent = policy.get('parent')
+    if parent:
+        hashes.extend(candidate_lineage(parent['run_id'], seen))
+    if 'candidate_sha256' in receipt:
+        hashes.append(receipt['candidate_sha256'])
+    return hashes
+
+
+def hybrid_handoff_count(run_id, seen=None):
+    """Count consumed explicit Codex interventions in the linked parent chain."""
+    seen = set() if seen is None else set(seen)
+    require(IDENTIFIER.fullmatch(run_id) and run_id not in seen and len(seen) < 8,
+            'candidate_lineage_invalid')
+    seen.add(run_id)
+    directory = core.STORE / run_id
+    policy = core.strict_json((directory / 'mission.json').read_text(encoding='utf-8'))
+    count = sum(task.get('hybrid_handoff') is not None for task in policy.get('tasks', []))
+    parent = policy.get('parent')
+    if parent:
+        count += hybrid_handoff_count(parent['run_id'], seen)
+    return count
 
 
 def register_evidence(path):
@@ -444,6 +560,9 @@ def verify_bound(out, policy, receipt, seen=None, root_override=None):
             inventory(files) == receipt['candidate_inventory'] and
             not link(out / 'candidate.patch') and patch == (out / 'candidate.patch').read_bytes(),
             'unattributed_edit')
+    if policy.get('parent'):
+        require(receipt['candidate_sha256'] not in candidate_lineage(policy['parent']['run_id']),
+                'repeated_candidate')
     verify_snapshot(out / 'scratch', files)
     return files
 
@@ -626,7 +745,9 @@ def run_bound(policy, raw, run_id, client):
     (out / 'mission.json').write_bytes(raw)
     receipt = {'schema_version': 2, 'run_id': run_id, 'mission_id': policy['mission_id'],
                'change_id': policy['change_id'], 'policy_sha256': digest(raw), 'inventory': inventory(base),
-               'parent': policy.get('parent'), 'tasks': [], 'calls': [], 'provenance': [], 'cloud_calls': 0,
+               'parent': policy.get('parent'), 'tasks': [], 'calls': [], 'provenance': [],
+               'cloud_calls': (parent or {}).get('cloud_calls', 0),
+               'hybrid_handoffs': (parent or {}).get('hybrid_handoffs', []),
                'execution': 'pending', 'review': 'pending', 'integration': 'not_applied', 'todo_complete': False,
                'limits': {'attempts_per_task': policy.get('attempts_per_task', 2),
                           'model_request_max': 12, 'generation_cap_per_request': 2048,
@@ -648,9 +769,16 @@ def run_bound(policy, raw, run_id, client):
             try:
                 registration = task['registration']
                 if registration['origin'] == 'cloud_model':
-                    require((parent and parent['consumed_calls'] and parent['status'] == 'partial')
-                            or registration.get('exception') == 'approved_architectural_exception',
-                            'escalation_not_admitted')
+                    handoff = task.get('hybrid_handoff')
+                    if handoff is not None:
+                        require(parent is not None and parent['consumed_calls'] > 0
+                                and hybrid_handoff_count(parent['run_id']) == 0,
+                                'hybrid_budget_exhausted')
+                        _validate_hybrid_handoff(task, parent, policy['parent'], handoff)
+                    else:
+                        require((parent and parent['consumed_calls'] and parent['status'] == 'partial')
+                                or registration.get('exception') == 'approved_architectural_exception',
+                                'escalation_not_admitted')
                 require(all(digest(files[p]) == scope['base_sha256'] for p, scope in
                             task['allowed_edits'].items()), 'stale_base')
                 ref = registration['proposal_sha256']
@@ -666,6 +794,17 @@ def run_bound(policy, raw, run_id, client):
                     'response_sha256': ref, 'contract_sha256': digest(raw),
                     'origin': registration['origin'], 'registration': registration,
                     'application': 'validated_exact_edit', 'edits': edits})
+                if registration['origin'] == 'cloud_model':
+                    receipt['cloud_calls'] += 1
+                    require(receipt['cloud_calls'] <= 1, 'hybrid_budget_exhausted')
+                    if task.get('hybrid_handoff') is not None:
+                        receipt.setdefault('hybrid_handoffs', []).append({
+                            'request_sha256': task['hybrid_handoff']['request_sha256'],
+                            'approval_sha256': task['hybrid_handoff']['approval_sha256'],
+                            'intervention_sha256': task['hybrid_handoff']['intervention_sha256'],
+                            'candidate_sha256': digest(render_patch(initial, files)),
+                            'model': registration['model'], 'usage': {'input_tokens': None,
+                                                                       'output_tokens': None}})
                 record['static'] = 'pass'
             except (ValueError, TypeError, KeyError, SyntaxError, OSError):
                 record['reason'] = 'registration_not_admitted'
@@ -725,5 +864,8 @@ def run_bound(policy, raw, run_id, client):
                    elapsed_seconds=time.monotonic() - started + (parent or {}).get('elapsed_seconds', 0),
                    status='static_candidate' if patch and all(t['static'] == 'pass' for t in receipt['tasks'])
                    else 'partial')
+    if parent is not None:
+        require(receipt['candidate_sha256'] not in candidate_lineage(parent['run_id']),
+                'repeated_candidate')
     core.save(out, receipt)
     return receipt
