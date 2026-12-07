@@ -455,7 +455,8 @@ def main():
     choice = doctor.add_mutually_exclusive_group()
     choice.add_argument('--candidate', metavar='COMMIT')
     choice.add_argument('--dev', metavar='COMMIT')
-    for command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration'):
+    for command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve',
+                    'reconcile-integration', 'hybrid-prepare', 'hybrid-continue'):
         operation = commands.add_parser(command)
         operation.add_argument('issue_url')
         operation.add_argument('--candidate', metavar='COMMIT')
@@ -473,6 +474,9 @@ def main():
             operation.add_argument('--attempt-id', required=True)
         if command in ('resolve', 'reconcile-integration'):
             operation.add_argument('--continuation-sha256')
+        if command == 'hybrid-continue':
+            operation.add_argument('--request-sha256', required=True)
+            operation.add_argument('--intervention', type=Path, required=True)
     for operation in ('enroll-propose', 'enroll-approve'):
         enroll = commands.add_parser(operation)
         enroll.add_argument('issue_url', nargs='?')
@@ -501,7 +505,8 @@ def main():
     standing.add_argument('--standing-policy', required=True, type=Path)
     args = parser.parse_args()
     home = Path(__file__).resolve().parents[1]
-    if args.command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration') and args.install_root is not None:
+    if args.command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve',
+                        'reconcile-integration', 'hybrid-prepare', 'hybrid-continue') and args.install_root is not None:
         if not args.install_root.is_absolute() or not args.candidate:
             print('WindKnot blocked: explicit_install_root_requires_candidate', file=sys.stderr)
             return 1
@@ -561,7 +566,8 @@ def main():
                 '--candidate', args.candidate, '--standing-policy', str(args.standing_policy)],
                 cwd=source, timeout=60)
             return result.returncode
-        elif command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve', 'reconcile-integration'):
+        elif command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve',
+                         'reconcile-integration', 'hybrid-prepare', 'hybrid-continue'):
             selected_policy, _ = load_policy(home, headless=True)
             if not is_sha(selected_policy.get('consumer_sha256')):
                 raise Blocked('consumer_capability_not_approved')
@@ -585,8 +591,11 @@ def main():
                 arguments.extend(['--attempt-id', args.attempt_id])
             if command in ('run-status', 'resolve', 'reconcile-integration') and args.continuation_sha256 is not None:
                 arguments.extend(['--continuation-sha256', args.continuation_sha256])
+            if command == 'hybrid-continue':
+                arguments.extend(['--request-sha256', args.request_sha256,
+                                  '--intervention', str(args.intervention)])
             result = subprocess.run(arguments,
-                                    cwd=source, timeout=7500 if command == 'resume' else 3600)
+                                    cwd=source, timeout=7500 if command in ('resume', 'hybrid-continue') else 3600)
             return result.returncode
         elif command == 'status':
             runtime.status(headless=args.headless)
