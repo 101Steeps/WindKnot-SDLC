@@ -23,6 +23,14 @@ import lite_opencode_policy as policy
 from lite_profiles import require, link
 from windknot_store import Blocked, Store, atomic_json, digest, encode, git, lock
 
+EXTERNAL_REVIEW_CONTRACT = (
+    b'WindKnot external review v1: independently inspect the exact candidate, approved issue and scope, '
+    b'and bound verification evidence in a fresh read-only context. Do not run tests, edit, integrate, '
+    b'publish, or claim actions not evidenced by the supplied records. Return only the strict v1 JSON report, '
+    b'with no free-text summary or completion claim. Reviewer identity and fresh-context values are '
+    b'unverified claims; do not present them as authenticated identity evidence.'
+)
+
 
 def document(path):
     path = Path(path)
@@ -1085,6 +1093,79 @@ def validate_cloud_report(report, request, request_hash):
     return report
 
 
+def external_review_expectations(issue_url, state, task):
+    """Derive review bindings only from the current validated mission evidence."""
+    _, issue_number = github.issue_identity(issue_url)
+    admission = state['admission']
+    return {
+        'issue_url': issue_url,
+        'issue_number': issue_number,
+        'requirements_sha256': admission['requirements_sha256'],
+        'admission_sha256': admission['admission_sha256'],
+        'scope_sha256': digest(encode(task.spec)),
+        'candidate_sha256': state['candidate_sha256'],
+        'verification_sha256': digest(encode(state['verification'])),
+        'reviewer_contract_sha256': digest(EXTERNAL_REVIEW_CONTRACT),
+    }
+
+
+def parse_external_review_report(raw):
+    try:
+        return lite.strict_json(raw)
+    except (ValueError, UnicodeError):
+        if raw.lstrip().startswith((b'{', b'[')):
+            raise ValueError('external_review_invalid') from None
+        raise ValueError('legacy_review_evidence_read_only') from None
+
+
+def validate_external_review_report(report, expected, allowed_paths):
+    """Validate a structured external review against trusted, current mission evidence."""
+    fields = {'schema_version', 'issue_url', 'issue_number', 'requirements_sha256',
+              'admission_sha256', 'scope_sha256', 'candidate_sha256', 'verification_sha256',
+              'reviewer_contract_sha256', 'reviewer_claim', 'verdict', 'findings'}
+    require(type(report) is dict and report.keys() == fields, 'external_review_invalid')
+    require(type(report['schema_version']) is int and report['schema_version'] == 1,
+            'external_review_invalid')
+    for name in ('issue_url', 'issue_number', 'requirements_sha256', 'admission_sha256',
+                 'scope_sha256', 'candidate_sha256', 'verification_sha256',
+                 'reviewer_contract_sha256'):
+        require(report[name] == expected[name], 'external_review_binding_changed')
+    require(type(report['issue_number']) is int and report['issue_number'] > 0,
+            'external_review_invalid')
+    for name in ('requirements_sha256', 'admission_sha256', 'scope_sha256', 'candidate_sha256',
+                 'verification_sha256', 'reviewer_contract_sha256'):
+        require(isinstance(report[name], str) and re.fullmatch(r'[a-f0-9]{64}', report[name]),
+                'external_review_invalid')
+    reviewer = report['reviewer_claim']
+    require(type(reviewer) is dict and reviewer.keys() == {
+                'provider', 'identity', 'model_identifier', 'fresh_context'}
+            and reviewer['provider'] == 'codex'
+            and isinstance(reviewer['identity'], str) and len(reviewer['identity']) <= 200
+            and re.fullmatch(r'/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+', reviewer['identity'])
+            and (reviewer['model_identifier'] is None or
+                 isinstance(reviewer['model_identifier'], str)
+                 and 0 < len(reviewer['model_identifier'].strip()) <= 200)
+            and reviewer['fresh_context'] is True, 'external_review_invalid')
+    require(type(report['verdict']) is str and report['verdict'] in ('accept', 'reject'),
+            'external_review_invalid')
+    findings = report['findings']
+    require(type(findings) is list and len(findings) <= 20, 'external_review_invalid')
+    permitted = set(allowed_paths)
+    ids = set()
+    for finding in findings:
+        require(type(finding) is dict and finding.keys() == {'id', 'paths', 'detail'}
+                and isinstance(finding['id'], str) and re.fullmatch(r'[a-z0-9-]{1,60}', finding['id'])
+                and finding['id'] not in ids, 'external_review_invalid')
+        ids.add(finding['id'])
+        paths = finding['paths']
+        require(type(paths) is list and paths and all(isinstance(path, str) and path in permitted
+                for path in paths) and len(paths) == len(set(paths)), 'external_review_invalid')
+        require(isinstance(finding['detail'], str)
+                and 0 < len(finding['detail'].strip()) <= 3000, 'external_review_invalid')
+    require((report['verdict'] == 'accept') == (not findings), 'external_review_invalid')
+    return report
+
+
 def check_cloud_review(run, state):
     request, request_hash = document(run.directory / 'cloud-review-request.json')
     report, report_hash = document(run.directory / 'cloud-review-response.json')
@@ -1122,8 +1203,12 @@ def check_delivery_review(run, state):
                 and proposal['admission'] == state['admission']
                 and proposal['verification'] == state['verification']
                 and state['review'] == {'candidate_sha256': proposal['candidate_sha256'], 'verdict': 'accept',
-                    'origin': 'owner-approved external review', 'reviewer': proposal['review']['reviewer'],
-                    'model_identifier': proposal['review']['model_identifier']}, 'external_approval_changed')
+                    'origin': 'owner-approved external review report',
+                    'reviewer_claim': proposal['review']['reviewer_claim'],
+                    'reviewer_identity_authenticated': False,
+                    'review_schema_version': proposal['review']['schema_version'],
+                    'reviewer_contract_sha256': proposal['review']['reviewer_contract_sha256']},
+                'external_approval_changed')
         identity, source = Store(run.home).load('candidate', proposal['delivery_runtime']['commit'],
                                                 proposal['delivery_runtime'])
         require(run.historical or Path(__file__).resolve() == (source / 'scripts/windknot_verification.py').resolve(),
@@ -1386,9 +1471,7 @@ def _external_proposal_locked(run, delivery_commit, report_path):
     require(report_path.is_absolute() and not any(link(p) for p in (report_path, *report_path.parents))
             and report_path.is_file() and report_path.stat().st_size <= 65536, 'external_review_invalid')
     report = report_path.read_bytes()
-    require(state['candidate_sha256'].encode() in report and b'Verdict: ACCEPT' in report
-            and b'/root/independent_review' in report and b'exact model identifier unavailable' in report,
-            'external_review_invalid')
+    review_report = parse_external_review_report(report)
     with configuration(run.home, value):
         require(admitted(run.url, value) == state['admission'], 'original_admission_changed')
         _, task = github.resolve(run.url)
@@ -1431,6 +1514,10 @@ def _external_proposal_locked(run, delivery_commit, report_path):
                 files[name] = content
         require(digest(consumer.encode({p: digest(b) for p, b in files.items()}))
                 == verification['snapshot_sha256'], 'original_candidate_changed')
+        expected_review = external_review_expectations(run.url, state, task)
+        allowed_paths = [task.spec['source'], task.spec['test'], *task.spec['context']]
+        review_report = validate_external_review_report(review_report, expected_review, allowed_paths)
+        require(review_report['verdict'] == 'accept', 'external_review_rejected')
     return {'version': 1, 'url': run.url, 'original_runtime': run.runtime,
             'delivery_runtime': identity, 'original_capability_sha256': capability_hash,
             'original_state_sha256': state_hash, 'original_review_record': state['review_record'],
@@ -1438,10 +1525,11 @@ def _external_proposal_locked(run, delivery_commit, report_path):
             'approved_scope': task.spec,
             'candidate_sha256': state['candidate_sha256'], 'provenance_run': state['provenance_run'],
             'verification': state['verification'],
-            'review': {'path': str(report_path), 'sha256': digest(report),
-                       'verdict': 'accept', 'reviewer': 'Codex agent /root/independent_review',
-                       'model_identifier': None, 'method': 'independent manual review; no test execution',
-                       'disclosure': 'A non-enum spec without maxLength may accept a valid string where the baseline raised KeyError; the approved scope enforces a supplied maximum.'},
+            'review': {'schema_version': 1, 'path': str(report_path), 'sha256': digest(report),
+                       'verdict': review_report['verdict'], 'reviewer_claim': review_report['reviewer_claim'],
+                       'reviewer_identity_authenticated': False,
+                       'reviewer_contract_sha256': review_report['reviewer_contract_sha256'],
+                       'findings': review_report['findings'], 'report': review_report},
             'integration_profile': value['verification'],
             'authority': 'trusted local operator; host Docker daemon accessible during integration'}
 
@@ -1453,7 +1541,22 @@ def external_run(run, proposal_hash):
     return run
 
 
+def retained_external_review(review):
+    require(isinstance(review, dict) and review.get('schema_version') == 1
+            and isinstance(review.get('path'), str)
+            and re.fullmatch(r'[a-f0-9]{64}', review.get('sha256', '')),
+            'legacy_review_evidence_read_only')
+    path = Path(review['path'])
+    require(path.is_absolute() and not any(link(part) for part in (path, *path.parents))
+            and path.is_file() and path.stat().st_size <= 65536, 'external_review_invalid')
+    raw = path.read_bytes()
+    require(digest(raw) == review['sha256'], 'external_proposal_changed')
+    return raw
+
+
 def external_approve(run, proposal, confirm):
+    require(isinstance(proposal, dict) and isinstance(proposal.get('review'), dict)
+            and proposal['review'].get('schema_version') == 1, 'legacy_review_evidence_read_only')
     raw = encode(proposal) + b'\n'
     fingerprint = digest(raw)
     print(json.dumps({'status': 'proposal_only', 'proposal_sha256': fingerprint,
@@ -1464,6 +1567,7 @@ def external_approve(run, proposal, confirm):
 
 
 def _external_approve_locked(run, proposal, fingerprint):
+    retained_external_review(proposal['review'])
     fresh = _external_proposal_locked(run, proposal['delivery_runtime']['commit'], Path(proposal['review']['path']))
     require(fresh == proposal, 'external_proposal_changed')
     external_run(run, fingerprint)
@@ -1484,6 +1588,10 @@ def external_resume(run, fingerprint):
     external_run(run, fingerprint)
     proposal, actual = document(run.directory / 'proposal.json')
     require(actual == fingerprint, 'external_proposal_changed')
+    if not isinstance(proposal.get('review'), dict) or proposal['review'].get('schema_version') != 1:
+        return {'status': 'BLOCKED', 'reason': 'legacy_review_evidence_read_only',
+                'proposal_sha256': actual}
+    retained_external_review(proposal['review'])
     with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'), \
             lock(run.directory / 'state.lock', 'issue_busy'):
         value, capability_hash = capability(run.home, run.runtime)
@@ -1506,8 +1614,11 @@ def external_resume(run, fingerprint):
                      'verification': proposal['verification'], 'provenance_run': proposal['provenance_run'],
                      'external_continuation': fingerprint,
                      'review': {'candidate_sha256': proposal['candidate_sha256'], 'verdict': 'accept',
-                                'origin': 'owner-approved external review',
-                                'reviewer': proposal['review']['reviewer'], 'model_identifier': None}}
+                                'origin': 'owner-approved external review report',
+                                'reviewer_claim': proposal['review']['reviewer_claim'],
+                                'reviewer_identity_authenticated': False,
+                                'review_schema_version': proposal['review']['schema_version'],
+                                'reviewer_contract_sha256': proposal['review']['reviewer_contract_sha256']}}
             check_delivery_review(run, state)
             preflight(value)
             _, task = github.resolve(run.url)
