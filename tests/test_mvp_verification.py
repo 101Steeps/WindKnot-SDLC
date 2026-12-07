@@ -91,6 +91,8 @@ class StandingMissionAuthorityTests(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'owner terminal enrollment is Linux-only')
     def test_approved_linux_self_development_profile_enrolls_without_prompt(self):
         regression = 'test_issue6_discovery.ApprovedRegression.test_approved_behavior'
+        registry_fixtures = {'version': 1, 'repositories': {'fixture-wk01': {
+            'repository': '101steeps/windknot-sdlc', 'scope': 'fixture-wk01'}}}
         test_root = Path(__file__).resolve().parent
         suite = unittest.defaultTestLoader.discover(str(test_root))
         def flatten(node):
@@ -111,7 +113,8 @@ class StandingMissionAuthorityTests(unittest.TestCase):
             'test_ids': test_ids, 'regression_test_id': regression,
             'allowed_skips': dict(delivery.LINUX_WINDOWS_SKIPS),
             'integration_authority': 'trusted-local-operator-host-docker',
-            'symbol_replacement': True, 'review_on_reject': 'stop'}
+            'symbol_replacement': True, 'review_on_reject': 'stop',
+            'registry_fixtures': registry_fixtures}
         review = {'kind': 'cloud', 'provider': 'codex', 'fresh_context': True,
                   'disclosure': 'approved_issue_scope_candidate_and_verification'}
         privileges = ['approved_verification', 'independent_cloud_review', 'local_commit',
@@ -119,24 +122,28 @@ class StandingMissionAuthorityTests(unittest.TestCase):
         policy_value = {**self.policy,
             'repositories': ['101steeps/windknot-sdlc'],
             'engineering_scope': [{'source': 'scripts/lite_opencode_discovery.py',
-                                   'symbol': 'issue_content'}],
+                                   'symbol': 'read'}],
             'execution_privileges': privileges,
             'review_disclosure': review['disclosure'],
             'verification_profiles': [verification], 'review_profiles': [review]}
         policy_value['resource_limits'] = {**policy_value['resource_limits'],
                                            'max_expected_tests': len(test_ids)}
         discovery = {'repository': '101steeps/windknot-sdlc', 'proposed_scope': {'spec': {
-            'source': 'scripts/lite_opencode_discovery.py', 'symbol': 'issue_content'}}}
+            'source': 'scripts/lite_opencode_discovery.py', 'symbol': 'read',
+            'registry_fixtures': registry_fixtures}}}
         capability = {'engineer_digest': ENGINEER, 'allow_local_commit': True,
                       'verification': verification, 'review': review}
         proposal = {'capability': capability}
         self.assertTrue(delivery.standing_mission_fits(policy_value, discovery, proposal))
         for mutate in (
+            lambda p: p['capability']['verification'].pop('registry_fixtures'),
             lambda p: p['capability']['verification']['allowed_skips'].update(
                 {'extra.Test.test_skip': 'new skip'}),
             lambda p: p['capability']['verification'].update(integration_authority='untrusted'),
             lambda p: p['capability']['verification'].update(expected_tests=float(len(test_ids))),
             lambda p: p['capability']['verification']['test_ids'].append('test.extra.Test.test_added'),
+            lambda p: p['capability']['verification']['registry_fixtures']['repositories'][
+                'fixture-wk01'].update(scope='fixture-expanded'),
             lambda p: p['capability']['review'].update(disclosure='unapproved disclosure'),
         ):
             changed = json.loads(json.dumps(proposal))

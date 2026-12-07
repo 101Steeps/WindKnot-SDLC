@@ -279,7 +279,18 @@ def read(operation, args):
     if operation == 'scopes':
         ids = sorted(policy['scopes'])
         require(all(IDENTIFIER.fullmatch(scope_id) for scope_id in ids), 'invalid_scope_id')
-        return page({'repository': repository}, 'scope_ids', ids, cursor)
+        registry = github.read_json(github.REGISTRY) if safe(github.REGISTRY).is_file() else {}
+        registrations = [identity for identity, entry in registry.get('repositories', {}).items()
+                         if isinstance(entry, dict) and entry.get('repository') == repository]
+        require(len(registrations) == 1, 'github_repository_registration_ambiguous')
+        identity = registrations[0]
+        canonical_identity, _ = github.issue_identity(
+            f'https://github.com/{identity}/issues/1')
+        require(canonical_identity == identity, 'invalid_github_repository_identity')
+        github.registration(identity)
+        repository_url = 'https://github.com/' + canonical_identity
+        return page({'repository': repository, 'repository_url': repository_url},
+                    'scope_ids', ids, cursor)
     spec = local.scope_policy(policy, scope)
     paths = permitted_paths(spec)
     context = {'repository': repository, 'scope': scope}

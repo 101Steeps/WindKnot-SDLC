@@ -223,7 +223,9 @@ class ConsumerRouting(unittest.TestCase):
         route = {'repository': 'one', 'scope': 'value-scope'}
         log = StringIO()
         with redirect_stderr(log), patch.object(lite, 'run') as run:
-            self.assertEqual(call('discover', operation='scopes', repository='one')['scope_ids'], ['value-scope'])
+            scopes = call('discover', operation='scopes', repository='one')
+            self.assertEqual(scopes['scope_ids'], ['value-scope'])
+            self.assertEqual(scopes['repository_url'], 'https://github.com/team/first')
             self.assertEqual(call('discover', operation='scope', **route)['requirement'], 'Change value to 11')
             verification = call('discover', operation='verification', **route)
             self.assertEqual(verification['selector'], 'literal_unittest')
@@ -260,6 +262,31 @@ class ConsumerRouting(unittest.TestCase):
         denial = call('propose', repository='one', scope='outside-policy', requirement='Other work')
         self.assertEqual(denial['status'], 'rejected')
         self.assertEqual(mcp.local.load(denial['id'])['reason'], 'scope_not_approved')
+
+    def test_registry_fixtures_are_closed_synthetic_data(self):
+        from lite_literal_acceptance import registry_fixture_files
+        fixtures = {'version': 1, 'repositories': {'fixture-wk01': {
+            'repository': '101steeps/windknot-sdlc', 'scope': 'fixture-scope'}}}
+        files = registry_fixture_files(fixtures)
+        self.assertEqual(set(files), {
+            '.local/windknot-registry-fixture-root/.trusted-root',
+            '.local/lite-input/opencode-github.json',
+            '.local/lite-input/opencode-policies.json',
+            '.local/lite-input/opencode-consumers.json'})
+        self.assertEqual(files['.local/windknot-registry-fixture-root/.trusted-root'],
+                         b'windknot synthetic registry root v1\n')
+        self.assertEqual(json.loads(files['.local/lite-input/opencode-github.json'])['repositories'][
+            '101steeps/windknot-sdlc']['issues'], {})
+        for bad in (
+            {**fixtures, 'setup': 'python -c "..."'},
+            {'version': True, 'repositories': fixtures['repositories']},
+            {'version': 1, 'repositories': {'fixture-wk01': {
+                'repository': '101steeps/windknot-sdlc', 'scope': 'fixture-scope', 'issues': {'6': 'private'}}}},
+            {'version': 1, 'repositories': {'fixture-wk01': {
+                'repository': '../../etc/passwd', 'scope': 'fixture-scope'}}},
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'invalid_registry_fixtures'):
+                registry_fixture_files(bad)
 
     def test_five_issue_pages_are_ordered_and_recoverable_without_refetching(self):
         self.github_registry()

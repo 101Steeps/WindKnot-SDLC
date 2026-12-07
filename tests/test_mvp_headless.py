@@ -159,6 +159,25 @@ class ReliabilityTests(unittest.TestCase):
                                          '-s', str(root)], cwd=root, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode == 0, success)
 
+    def test_literal_regression_renders_structured_keyword_arguments(self):
+        selector = {'module': 'example', 'symbol': 'select', 'regression': {
+            'args': [], 'kwargs': {'values': [0, None, 1]}, 'expected': [0, 1]}, 'compatibility': []}
+        data = consumer.literal_regression(selector)
+        self.assertIn(b'select(values=[0, None, 1])', data)
+        consumer.vet_regression(data, selector)
+        for bad_kwargs in ({'class': 1}, {'bad-key': 1}, {1: 1}):
+            malformed = {**selector, 'regression': {**selector['regression'], 'kwargs': bad_kwargs}}
+            with self.subTest(kwargs=bad_kwargs), self.assertRaisesRegex(ValueError, 'invalid_literal_case'):
+                consumer.literal_regression(malformed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'test_example.py').write_bytes(data)
+            (root / 'example.py').write_text(
+                'def select(*, values):\n    return [v for v in values if v is not None]\n')
+            result = subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', str(root)],
+                                    cwd=root, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_pinned_model_drift_never_posts(self):
         client = lite.Ollama(expected_digest='a' * 64)
         replies = [{'version': 'synthetic'}, {'models': [

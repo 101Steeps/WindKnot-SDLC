@@ -12,6 +12,8 @@ PROPOSALS = lite.ROOT / '.local/v5-admissions'
 GIT_SELECTOR = 'git_patch_bytes'
 LITERAL_SELECTOR = 'literal_unittest'
 GIT_DEPENDENCY = 'scripts/pragmatic_admission.py'
+REGISTRY_FIXTURE_ROOT = Path('/work/.local/windknot-registry-fixture-root')
+REGISTRY_FIXTURE_MARKER = '.local/windknot-registry-fixture-root/.trusted-root'
 
 
 def validate_import_root(root):
@@ -62,6 +64,13 @@ def repository_root(repository):
     path = Path(roots[repository])
     require(path.is_absolute(), 'repository_root_not_absolute')
     root = safe(path).resolve(strict=True)
+    if path == REGISTRY_FIXTURE_ROOT:
+        marker = safe(REGISTRY_FIXTURE_ROOT / Path(REGISTRY_FIXTURE_MARKER).name)
+        require(repository.startswith('fixture-') and root == REGISTRY_FIXTURE_ROOT
+                and marker.is_file()
+                and marker.read_bytes() == b'windknot synthetic registry root v1\n',
+                'invalid_registry_fixture_root')
+        return root
     engine = lite.ROOT.resolve()
     require(not root.is_relative_to(engine) and not engine.is_relative_to(root),
             'trusted_engine_overlaps_target')
@@ -77,6 +86,8 @@ def scope_policy(policy, scope):
     selector = spec['selector']
     if selector == LITERAL_SELECTOR:
         fields |= {'import_root', 'module', 'regression', 'compatibility'}
+        if 'registry_fixtures' in spec:
+            fields.add('registry_fixtures')
         if 'runtime_dependencies' in spec:
             fields.add('runtime_dependencies')
     dependencies = spec.get('runtime_dependencies', [])
@@ -92,8 +103,13 @@ def scope_policy(policy, scope):
             == 2 + len(spec['context']) + len(dependencies)
             and type(spec['attempts_per_task']) is int and 1 <= spec['attempts_per_task'] <= 2
             and selector in {GIT_SELECTOR, LITERAL_SELECTOR}, 'invalid_scope_policy')
-    require(not {'_check_consumer.py', '_lite_legacy_checks.py', '_selector.json'}.intersection(
-        name.casefold() for name in [spec['source'], *spec['context'], *dependencies]), 'reserved_evaluator_path')
+    reserved = {'_check_consumer.py', '_lite_legacy_checks.py', '_selector.json'}
+    from lite_literal_acceptance import FIXTURE_PATHS
+    reserved.update(path.casefold() for path in FIXTURE_PATHS.values())
+    reserved.add(REGISTRY_FIXTURE_MARKER.casefold())
+    require(not reserved.intersection(name.casefold() for name in
+                                      [spec['source'], spec['test'], *spec['context'], *dependencies]),
+            'reserved_evaluator_path')
     for field in ('requirement', 'test_requirement'):
         lite.scan('policy.txt', spec[field].encode('utf-8'))
     if selector == GIT_SELECTOR:
@@ -102,15 +118,29 @@ def scope_policy(policy, scope):
                 'unsupported_git_selector_scope')
     else:
         validate_import_root(spec['import_root'])
+        from lite_literal_acceptance import _case
         module = spec['module']
         require(module.isidentifier() and spec['symbol'].isidentifier()
                 and spec['source'] == (Path(spec['import_root']) / (module + '.py')).as_posix()
                 and isinstance(spec['compatibility'], list) and len(spec['compatibility']) <= 16
-                and spec['regression'].keys() == {'args', 'baseline', 'expected'}
+                and {'args', 'baseline', 'expected'} <= spec['regression'].keys() <=
+                    {'args', 'baseline', 'expected', 'kwargs'}
                 and spec['regression']['baseline'] != spec['regression']['expected']
-                and all(case.keys() == {'args', 'expected'} for case in spec['compatibility'])
-                and all(isinstance(case['args'], list) for case in [spec['regression'], *spec['compatibility']]),
+                and all({'args', 'expected'} <= case.keys() <= {'args', 'expected', 'kwargs'}
+                        for case in spec['compatibility'])
+                and all(isinstance(case['args'], list)
+                        and isinstance(case.get('kwargs', {}), dict)
+                        and len(case['args']) <= 32 and len(case.get('kwargs', {})) <= 32
+                        and all(isinstance(key, str) and key.isidentifier()
+                                for key in case.get('kwargs', {}))
+                        for case in [spec['regression'], *spec['compatibility']]),
                 'invalid_literal_selector')
+        _case(spec['regression'], baseline=True)
+        for case in spec['compatibility']:
+            _case(case)
+        if 'registry_fixtures' in spec:
+            from lite_literal_acceptance import registry_fixture_files
+            registry_fixture_files(spec['registry_fixtures'])
         require(module not in {'_check_consumer', '_lite_legacy_checks', 'lite_regression'}
                 and module not in sys.stdlib_module_names, 'reserved_module_name')
     return spec

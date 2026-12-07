@@ -52,9 +52,10 @@ def failure_details(stderr, selector):
     marker = re.search(rb'^AssertionError: case_failure=(\{[^\r\n]+\})$', stderr, re.M)
     require(marker is not None, 'verification_failure_details_missing')
     details = lite.strict_json(marker.group(1).decode('utf-8'))
-    require(isinstance(details, dict) and details.keys() == {'args', 'expected', 'actual'}
-            and any(encode([details['args'], details['expected']])
-                    == encode([case['args'], case['expected']])
+    require(isinstance(details, dict) and details.keys() in (
+                {'args', 'expected', 'actual'}, {'args', 'kwargs', 'expected', 'actual'})
+            and any(encode([details['args'], details.get('kwargs', {}), details['expected']])
+                    == encode([case['args'], case.get('kwargs', {}), case['expected']])
                     for case in (selector['regression'], *selector['compatibility'])),
             'verification_failure_details_unapproved')
     mismatch = (encode(details['actual']) != encode(details['expected'])
@@ -120,6 +121,8 @@ class ConsumerTask:
                 require(lite.sha(self.literal_dependency) == record['dependency_sha256'], 'stale_proposal')
                 self.selector = {key: spec[key] for key in
                                  ('import_root', 'module', 'symbol', 'test', 'regression', 'compatibility')}
+                if 'registry_fixtures' in spec:
+                    self.selector['registry_fixtures'] = spec['registry_fixtures']
             self.binding = lite.sha(encode({'admission': record, 'image': self.image}))
             return
         repository, separator, task = proposal.partition('--')
@@ -296,6 +299,9 @@ class ConsumerTask:
             files[local.GIT_DEPENDENCY] = self.git_dependency
         else:
             files['_selector.json'] = encode(self.selector)
+            if 'registry_fixtures' in self.selector:
+                from lite_literal_acceptance import registry_fixture_files
+                files.update(registry_fixture_files(self.selector['registry_fixtures']))
             if self.local_policy:
                 files['_lite_legacy_checks.py'] = self.literal_dependency
         binding = {'selector_id': self.run_id(name), 'run_id': receipt['run_id'],
@@ -382,16 +388,23 @@ def literal_regression(selector):
     """Render only the approved ordinary Python unittest, then use the existing vetter."""
     require(selector['module'].isidentifier() and selector['symbol'].isidentifier(),
             'invalid_literal_selector')
+    from lite_literal_acceptance import _case
+    _case(selector['regression'], baseline='baseline' in selector['regression'])
+    for case in selector['compatibility']:
+        _case(case)
     cases = [selector['regression'], *selector['compatibility']]
     lite.strict_json(json.dumps(cases, allow_nan=False))
     args = ', '.join(repr(value) for value in selector['regression']['args'])
+    kwargs = selector['regression'].get('kwargs', {})
+    keyword_text = ''.join(('' if not args and index == 0 else ', ') + f'{name}={value!r}'
+                           for index, (name, value) in enumerate(sorted(kwargs.items())))
     expected = repr(selector['regression']['expected'])
     message = selector['regression'].get('message')
     suffix = ', ' + repr(message) if message is not None else ''
     text = (f"import unittest\nfrom {selector['module']} import {selector['symbol']}\n\n"
             f"class ApprovedRegression(unittest.TestCase):\n"
             f"    def test_approved_behavior(self):\n"
-            f"        self.assertEqual({selector['symbol']}({args}), {expected}{suffix})\n")
+            f"        self.assertEqual({selector['symbol']}({args}{keyword_text}), {expected}{suffix})\n")
     data = text.encode('utf-8')
     require(len(data) <= 24000, 'regression_too_large')
     vet_regression(data, selector)
@@ -413,9 +426,11 @@ def vet_regression(data, selector):
     require(isinstance(test, ast.FunctionDef) and test.name.startswith('test_'), 'regression_not_admitted')
     regression = selector['regression']
     args = ', '.join(repr(arg) for arg in regression['args'])
+    kwargs = ''.join(('' if not args and index == 0 else ', ') + f'{name}={value!r}'
+                     for index, (name, value) in enumerate(sorted(regression.get('kwargs', {}).items())))
     message = ', ' + repr(regression['message']) if 'message' in regression else ''
     expected = ast.parse(f"def {test.name}(self):\n"
-                         f"    self.assertEqual({selector['symbol']}({args}), {regression['expected']!r}{message})").body[0]
+                         f"    self.assertEqual({selector['symbol']}({args}{kwargs}), {regression['expected']!r}{message})").body[0]
     require(not test.decorator_list and ast.dump(test.args) == ast.dump(expected.args)
             and test.returns is None and len(test.body) == 1
             and ast.dump(test.body[0]) == ast.dump(expected.body[0]), 'regression_not_admitted')
