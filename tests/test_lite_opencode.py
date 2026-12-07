@@ -263,6 +263,42 @@ class ConsumerRouting(unittest.TestCase):
         self.assertEqual(denial['status'], 'rejected')
         self.assertEqual(mcp.local.load(denial['id'])['reason'], 'scope_not_approved')
 
+    def test_issue_discovery_resolves_registered_repository_id_without_owner_guess(self):
+        self.github_registry()
+        issue = {'state': 'open', 'title': 'Original M3.5 task', 'body': 'Use admitted repository ID one.'}
+        with redirect_stderr(StringIO()), patch.object(mcp.github, 'read_issue', return_value=issue) as read:
+            result = call('discover', operation='issue', repository_id='one', issue_number=5)
+        self.assertEqual(result['issue_url'], 'https://github.com/team/first/issues/5')
+        self.assertEqual((result['repository'], result['number']), ('one', 5))
+        read.assert_called_once_with('https://github.com/team/first/issues/5')
+        self.assertFalse(mcp.local.PROPOSALS.exists())
+
+    def test_issue_discovery_rejects_bad_selectors_before_fetch(self):
+        self.github_registry()
+        invalid = [
+            ({'repository_id': 'one'}, 'invalid_issue_selector'),
+            ({'issue_number': 5}, 'invalid_issue_selector'),
+            ({'issue_url': 'https://github.com/team/first/issues/5',
+              'repository_id': 'one', 'issue_number': 5}, 'invalid_issue_selector'),
+            ({'repository_id': 'one', 'issue_number': 0}, 'invalid_tool_arguments'),
+            ({'repository_id': 'one', 'issue_number': -1}, 'invalid_tool_arguments'),
+            ({'repository_id': 'one', 'issue_number': True}, 'invalid_tool_arguments'),
+            ({'repository_id': 'one', 'issue_number': '5'}, 'invalid_tool_arguments'),
+            ({'repository_id': 'missing', 'issue_number': 5}, 'unknown_repository'),
+        ]
+        with redirect_stderr(StringIO()), patch.object(mcp.github, 'read_issue') as read:
+            for arguments, reason in invalid:
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, reason):
+                    call('discover', operation='issue', **arguments)
+            registry = json.loads(mcp.github.REGISTRY.read_text(encoding='utf-8'))
+            registry['repositories']['other/duplicate'] = {
+                'repository': 'one', 'issues': {'5': {}}}
+            mcp.github.REGISTRY.write_bytes(consumer.encode(registry))
+            with self.assertRaisesRegex(ValueError, 'github_repository_registration_ambiguous'):
+                call('discover', operation='issue', repository_id='one', issue_number=5)
+            read.assert_not_called()
+        self.assertFalse(mcp.local.PROPOSALS.exists())
+
     def test_registry_fixtures_are_closed_synthetic_data(self):
         from lite_literal_acceptance import registry_fixture_files
         fixtures = {'version': 1, 'repositories': {'fixture-wk01': {
