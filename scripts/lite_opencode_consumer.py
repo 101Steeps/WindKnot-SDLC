@@ -20,12 +20,22 @@ DRIVER = lite.ROOT / 'fixtures/lite-qualification/check_consumer.py'
 IMAGE = 'sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34'
 GIT_IMAGE = 'sha256:acb7243cabea678dc927ec9020c633d3d82b37b86b1bbcd49dd3f95f6b77ba89'
 PY314_REPOSITORY_IMAGE = 'sha256:f0280f6299789bf8b54c1917011c2fc408531897e58d1fddca3bcd08eb1e1699'
+MAX_BASELINE_RED_ATTEMPTS = 2
 PHASES = ('implementation', 'tests', 'repair')
 DOCKER = 'docker'
 DOCKER_HOST = None
 DOCKER_CONFIG = None
 DOCKER_RECEIPTS = None
 RUNTIME_BASELINE = None
+
+
+class OfflinePreflightInfrastructure(Exception):
+    """A retryable Docker failure with known pre-execution or cleaned state."""
+    def __init__(self, kind, stdout=b'', stderr=b'', stage='image_inspect'):
+        self.kind = kind
+        self.stdout = stdout if isinstance(stdout, bytes) else b''
+        self.stderr = stderr if isinstance(stderr, bytes) else b''
+        self.stage = stage
 
 
 def safe(path):
@@ -275,13 +285,24 @@ class ConsumerTask:
         lite.run(path, run, client)
 
     def baseline_red_preflight(self):
-        """Prove the approved literal regression fails on its pinned baseline before dispatch."""
+        """Prove the approved regression fails on its pinned baseline before dispatch."""
         self.directory.mkdir(parents=True, exist_ok=True)
-        require(not self.git_selector, 'trusted_baseline_regression_unavailable')
+        from windknot_store import atomic_json, lock
+        with lock(safe(self.directory / 'baseline-red.lock'), 'baseline_red_preflight_busy'):
+            return self._baseline_red_preflight_locked(atomic_json)
+
+    def _baseline_red_preflight_locked(self, atomic_json):
         regression = self.selector.get('regression')
-        require(isinstance(regression, dict) and {'args', 'baseline', 'expected'} <= regression.keys()
-                and regression['baseline'] != regression['expected'],
-                'trusted_baseline_regression_unavailable')
+        if self.git_selector:
+            require(regression == {'args': ['true'], 'expected': '6e65770a',
+                                   'message': 'git_patch_expected_byte_mismatch'}
+                    and self.selector.get('compatibility') == ['false', 'input'],
+                    'trusted_baseline_regression_unavailable')
+        else:
+            require(isinstance(regression, dict)
+                    and {'args', 'baseline', 'expected'} <= regression.keys()
+                    and regression['baseline'] != regression['expected'],
+                    'trusted_baseline_regression_unavailable')
         regression_bytes = literal_regression(self.selector)
         vet_regression(regression_bytes, self.selector)
         inputs = read_inputs(self.policy('implementation', None))
@@ -304,13 +325,19 @@ class ConsumerTask:
         # let target code spoof the expected failure through monkeypatching.
         evaluator = self.driver if self.local_policy else safe(
             lite.ROOT / 'scripts/lite_literal_acceptance.py').read_bytes()
-        legacy_checks = self.literal_dependency if self.local_policy else safe(DRIVER).read_bytes()
         files['_check_consumer.py'] = evaluator
-        files['_selector.json'] = encode(self.selector)
-        files['_lite_legacy_checks.py'] = legacy_checks
-        if 'registry_fixtures' in self.selector:
-            from lite_literal_acceptance import registry_fixture_files
-            files.update(registry_fixture_files(self.selector['registry_fixtures']))
+        proof_dependencies = {}
+        if self.git_selector:
+            files[local.GIT_DEPENDENCY] = self.git_dependency
+            proof_dependencies['git_dependency_sha256'] = lite.sha(self.git_dependency)
+        else:
+            legacy_checks = self.literal_dependency if self.local_policy else safe(DRIVER).read_bytes()
+            files['_selector.json'] = encode(self.selector)
+            files['_lite_legacy_checks.py'] = legacy_checks
+            proof_dependencies['legacy_checks_sha256'] = lite.sha(legacy_checks)
+            if 'registry_fixtures' in self.selector:
+                from lite_literal_acceptance import registry_fixture_files
+                files.update(registry_fixture_files(self.selector['registry_fixtures']))
         baseline_inventory = {path: lite.sha(data) for path, data in inputs.items() if data is not None}
         binding = {
             'schema': 1, 'kind': 'trusted_baseline_red_preflight',
@@ -321,48 +348,137 @@ class ConsumerTask:
             'selector_sha256': lite.sha(encode(self.selector)),
             'runtime_dependencies': runtime_dependencies,
             'snapshot_inventory': {path: lite.sha(data) for path, data in files.items()},
-            'driver_sha256': lite.sha(evaluator), 'legacy_checks_sha256': lite.sha(legacy_checks),
+            'driver_sha256': lite.sha(evaluator), **proof_dependencies,
             'image': self.image,
         }
         proof_path = safe(self.directory / 'baseline-red.acceptance.json')
-        if not proof_path.exists():
-            with TemporaryDirectory(dir=self.directory) as temporary:
-                target = Path(temporary) / 'snapshot'
-                snapshot(target, files)
-                outcome, stdout, stderr = offline(target, 'red', self.image, isolated=True)
+        binding_sha = lite.sha(encode(binding))
+
+        def log_data(digest, stream):
+            require(isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest),
+                    'baseline_red_preflight_changed')
+            data = safe(self.directory / f'baseline-red.{digest}.{stream}.txt').read_bytes()
+            require(lite.sha(data) == digest, 'baseline_red_preflight_changed')
+            return data
+
+        def validate(proof):
+            require(isinstance(proof, dict)
+                    and set(proof) == set(binding) | {'exit_code', 'stdout_sha256', 'stderr_sha256'}
+                    and all(proof[key] == value for key, value in binding.items())
+                    and type(proof['exit_code']) is int and proof['exit_code'] == 1,
+                    'baseline_red_preflight_changed')
+            logs = {stream: log_data(proof[stream + '_sha256'], stream)
+                    for stream in ('stdout', 'stderr')}
+            test_path = ('/work/' + self.spec['test']).encode('utf-8')
+            test_lines = [index for index, line in enumerate(regression_bytes.splitlines(), 1)
+                          if line.startswith(b'        self.assertEqual(')]
+            require(len(test_lines) == 1, 'trusted_baseline_regression_unavailable')
+            test_line = str(test_lines[0]).encode('ascii')
+            stderr = logs['stderr']
+            work_frames = re.findall(rb'^  File "(/work/[^"\r\n]+)", line [0-9]+, in [^\r\n]+$',
+                                     stderr, re.M)
+            require(re.search(rb'^regression=expected_assertion_failure\r?$', logs['stdout'], re.M)
+                    and re.search(rb'^python=3\.11\.\d+ child_egress=denied\r?$', logs['stdout'], re.M)
+                    and re.search(rb'^FAIL: test_approved_behavior '
+                                  rb'\(lite_regression\.ApprovedRegression\.test_approved_behavior\)\r?$',
+                                  stderr, re.M)
+                    and re.search(rb'^  File "' + re.escape(test_path) + rb'", line ' + test_line
+                                  + rb', in test_approved_behavior\r?$', stderr, re.M)
+                    and re.search(rb'^AssertionError: .+\r?$', stderr, re.M)
+                    and work_frames == [test_path], 'baseline_red_preflight_failed')
+
+        if proof_path.exists():
+            validate(read_json(proof_path))
+            return
+
+        def attempt_paths(number):
+            prefix = f'baseline-red.attempt-{number:03d}'
+            return (safe(self.directory / (prefix + '.started.json')),
+                    safe(self.directory / (prefix + '.result.json')))
+
+        attempts = []
+        for number in range(1, MAX_BASELINE_RED_ATTEMPTS + 1):
+            started_path, result_path = attempt_paths(number)
+            if not started_path.exists() and not result_path.exists():
+                if any(path.exists() for later in range(number + 1, MAX_BASELINE_RED_ATTEMPTS + 1)
+                       for path in attempt_paths(later)):
+                    raise ValueError('baseline_red_preflight_changed')
+                break
+            require(started_path.is_file() and result_path.is_file(),
+                    'baseline_red_preflight_interrupted')
+            started = read_json(started_path)
+            require(started == {'schema': 1, 'attempt': number, 'binding_sha256': binding_sha},
+                    'baseline_red_preflight_changed')
+            result = read_json(result_path)
+            require(isinstance(result, dict) and result.get('schema') == 1
+                    and result.get('attempt') == number
+                    and result.get('binding_sha256') == binding_sha,
+                    'baseline_red_preflight_changed')
+            if result.get('state') == 'retryable_infrastructure':
+                require(set(result) == {'schema', 'attempt', 'binding_sha256', 'state',
+                                        'error_kind', 'error_stage', 'stdout_sha256', 'stderr_sha256'}
+                        and result['error_kind'] in {'docker_command_failed', 'docker_timeout',
+                                                     'docker_unavailable'}
+                        and result['error_stage'] in {'image_inspect', 'container_inspect',
+                                                      'container_cp', 'container_start',
+                                                      'container_wait', 'container_logs'},
+                        'baseline_red_preflight_changed')
+                log_data(result['stdout_sha256'], 'stdout')
+                log_data(result['stderr_sha256'], 'stderr')
+                attempts.append((number, result))
+                continue
+            require(result.get('state') == 'completed' and set(result) == {
+                    'schema', 'attempt', 'binding_sha256', 'state', 'proof'}
+                    and isinstance(result['proof'], dict), 'baseline_red_preflight_changed')
+            validate(result['proof'])
+            if not proof_path.exists():
+                save_new(proof_path, encode(result['proof']))
+            return
+
+        if proof_path.exists():
+            validate(read_json(proof_path))
+            return
+        if attempts and attempts[-1][0] >= MAX_BASELINE_RED_ATTEMPTS:
+            raise ValueError('baseline_red_preflight_exhausted')
+
+        for number in range(len(attempts) + 1, MAX_BASELINE_RED_ATTEMPTS + 1):
+            started_path, result_path = attempt_paths(number)
+            require(not started_path.exists() and not result_path.exists(),
+                    'baseline_red_preflight_changed')
+            save_new(started_path, encode({'schema': 1, 'attempt': number,
+                                           'binding_sha256': binding_sha}))
+            try:
+                with TemporaryDirectory(dir=self.directory) as temporary:
+                    target = Path(temporary) / 'snapshot'
+                    snapshot(target, files)
+                    selector_args = (self.spec['test'],) if self.git_selector else ()
+                    outcome, stdout, stderr = offline(target, 'red', self.image, *selector_args,
+                                                      isolated=True, retry_preflight=True)
+            except OfflinePreflightInfrastructure as error:
+                stdout, stderr = error.stdout, error.stderr
+                save_log(self.directory, 'baseline-red', 'stdout', stdout)
+                save_log(self.directory, 'baseline-red', 'stderr', stderr)
+                atomic_json(result_path, {'schema': 1, 'attempt': number,
+                                          'binding_sha256': binding_sha,
+                                          'state': 'retryable_infrastructure',
+                                          'error_kind': error.kind,
+                                          'error_stage': error.stage,
+                                          'stdout_sha256': lite.sha(stdout),
+                                          'stderr_sha256': lite.sha(stderr)})
+                if number == MAX_BASELINE_RED_ATTEMPTS:
+                    raise ValueError('baseline_red_preflight_exhausted') from None
+                continue
             save_log(self.directory, 'baseline-red', 'stdout', stdout)
             save_log(self.directory, 'baseline-red', 'stderr', stderr)
-            save_new(proof_path, encode({**binding, 'exit_code': outcome,
-                                        'stdout_sha256': lite.sha(stdout),
-                                        'stderr_sha256': lite.sha(stderr)}))
-        proof = read_json(proof_path)
-        require(set(proof) == set(binding) | {'exit_code', 'stdout_sha256', 'stderr_sha256'}
-                and all(proof[key] == value for key, value in binding.items())
-                and type(proof['exit_code']) is int and proof['exit_code'] == 1,
-                'baseline_red_preflight_changed')
-        logs = {}
-        for stream in ('stdout', 'stderr'):
-            digest = proof[stream + '_sha256']
-            require(re.fullmatch(r'[a-f0-9]{64}', digest), 'baseline_red_preflight_changed')
-            logs[stream] = safe(self.directory / f'baseline-red.{digest}.{stream}.txt').read_bytes()
-            require(lite.sha(logs[stream]) == digest, 'baseline_red_preflight_changed')
-        test_path = ('/work/' + self.spec['test']).encode('utf-8')
-        test_lines = [index for index, line in enumerate(regression_bytes.splitlines(), 1)
-                      if line.startswith(b'        self.assertEqual(')]
-        require(len(test_lines) == 1, 'trusted_baseline_regression_unavailable')
-        test_line = str(test_lines[0]).encode('ascii')
-        stderr = logs['stderr']
-        work_frames = re.findall(rb'^  File "(/work/[^"\r\n]+)", line [0-9]+, in [^\r\n]+$',
-                                 stderr, re.M)
-        require(re.search(rb'^regression=expected_assertion_failure\r?$', logs['stdout'], re.M)
-                and re.search(rb'^python=3\.11\.\d+ child_egress=denied\r?$', logs['stdout'], re.M)
-                and re.search(rb'^FAIL: test_approved_behavior '
-                              rb'\(lite_regression\.ApprovedRegression\.test_approved_behavior\)\r?$',
-                              stderr, re.M)
-                and re.search(rb'^  File "' + re.escape(test_path) + rb'", line ' + test_line
-                              + rb', in test_approved_behavior\r?$', stderr, re.M)
-                and re.search(rb'^AssertionError: .+\r?$', stderr, re.M)
-                and work_frames == [test_path], 'baseline_red_preflight_failed')
+            proof = {**binding, 'exit_code': outcome,
+                     'stdout_sha256': lite.sha(stdout), 'stderr_sha256': lite.sha(stderr)}
+            atomic_json(result_path, {'schema': 1, 'attempt': number,
+                                      'binding_sha256': binding_sha, 'state': 'completed',
+                                      'proof': proof})
+            validate(proof)
+            save_new(proof_path, encode(proof))
+            return
+        raise ValueError('baseline_red_preflight_exhausted')
 
     def evaluate(self, phase, receipt, red=False, *, record=True):
         name = 'red' if red else ('check' if phase == 'tests' else phase)
@@ -481,9 +597,18 @@ def literal_regression(selector):
     require(selector['module'].isidentifier() and selector['symbol'].isidentifier(),
             'invalid_literal_selector')
     from lite_literal_acceptance import _case
-    _case(selector['regression'], baseline='baseline' in selector['regression'])
-    for case in selector['compatibility']:
-        _case(case)
+    regression = selector['regression']
+    git_patch = selector['module'] == '_check_consumer' and selector['symbol'] == 'probe'
+    if git_patch:
+        require(set(selector) == {'module', 'symbol', 'test', 'regression', 'compatibility'}
+                and regression == {'args': ['true'], 'expected': '6e65770a',
+                                   'message': 'git_patch_expected_byte_mismatch'}
+                and selector['compatibility'] == ['false', 'input'], 'invalid_git_patch_regression')
+        _case({key: value for key, value in regression.items() if key != 'message'})
+    else:
+        _case(regression, baseline='baseline' in regression)
+        for case in selector['compatibility']:
+            _case(case)
     cases = [selector['regression'], *selector['compatibility']]
     lite.strict_json(json.dumps(cases, allow_nan=False))
     args = ', '.join(repr(value) for value in selector['regression']['args'])
@@ -528,7 +653,8 @@ def vet_regression(data, selector):
             and ast.dump(test.body[0]) == ast.dump(expected.body[0]), 'regression_not_admitted')
 
 
-def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False, repository_image=False):
+def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False, repository_image=False,
+            retry_preflight=False):
     def docker(*args, check=True):
         options = [DOCKER]
         if DOCKER_HOST is not None:
@@ -541,7 +667,21 @@ def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False, re
             (image == PY314_REPOSITORY_IMAGE and repository_image and isolated
              and mode in ('repository', 'standalone-red', 'standalone-green', 'inventory')),
             'unapproved_offline_image')
-    approved_image = json.loads(docker('image', 'inspect', image).stdout)[0]
+    try:
+        approved_image = json.loads(docker('image', 'inspect', image).stdout)[0]
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+        if not retry_preflight:
+            raise
+        kind = ('docker_timeout' if isinstance(error, subprocess.TimeoutExpired)
+                else 'docker_command_failed' if isinstance(error, subprocess.CalledProcessError)
+                else 'docker_unavailable')
+        output = getattr(error, 'stdout', None) or getattr(error, 'output', None)
+        if isinstance(output, str):
+            output = output.encode('utf-8', 'replace')
+        stderr = getattr(error, 'stderr', None)
+        if isinstance(stderr, str):
+            stderr = stderr.encode('utf-8', 'replace')
+        raise OfflinePreflightInfrastructure(kind, output, stderr) from None
     require(approved_image['Id'] == image and approved_image['Os'] == 'linux'
             and approved_image['Architecture'] == 'amd64', 'offline_image_mismatch')
     interpreter = 'python3' if image == GIT_IMAGE else 'python'
@@ -555,6 +695,8 @@ def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False, re
     receipt_path = None
     if DOCKER_RECEIPTS is not None:
         receipt_path = safe(DOCKER_RECEIPTS / ('container-' + container + '.json'))
+    stage = 'container_inspect'
+    operation_error = None
     try:
         if receipt_path is not None:
             from windknot_store import atomic_json
@@ -569,11 +711,17 @@ def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False, re
                 and host['Memory'] == 512 * 1024 * 1024
                 and 'no-new-privileges' in host['SecurityOpt'],
                 'offline_isolation_verification_failed')
+        stage = 'container_cp'
         docker('cp', str(snapshot_path) + '/.', container + ':/work/')
+        stage = 'container_start'
         docker('start', container)
+        stage = 'container_wait'
         outcome = int(docker('wait', container).stdout)
+        stage = 'container_logs'
         logs = docker('logs', container)
         return outcome, logs.stdout, logs.stderr
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+        operation_error = error
     finally:
         # This is the disposable container just created above, never an owner container.
         cleanup = docker('rm', '-f', container, check=False)
@@ -581,3 +729,18 @@ def offline(snapshot_path, mode, image=IMAGE, *selector_args, isolated=False, re
             atomic_json(receipt_path, {'container': container, 'image': image,
                                       'state': 'removed' if cleanup.returncode == 0 else 'cleanup_failed'})
         require(cleanup.returncode == 0, 'offline_cleanup_failed')
+    if operation_error is not None:
+        if retry_preflight and stage in {'container_inspect', 'container_cp', 'container_start',
+                                         'container_wait', 'container_logs'}:
+            kind = ('docker_timeout' if isinstance(operation_error, subprocess.TimeoutExpired)
+                    else 'docker_command_failed' if isinstance(operation_error,
+                                                                subprocess.CalledProcessError)
+                    else 'docker_unavailable')
+            output = getattr(operation_error, 'stdout', None) or getattr(operation_error, 'output', None)
+            if isinstance(output, str):
+                output = output.encode('utf-8', 'replace')
+            stderr = getattr(operation_error, 'stderr', None)
+            if isinstance(stderr, str):
+                stderr = stderr.encode('utf-8', 'replace')
+            raise OfflinePreflightInfrastructure(kind, output, stderr, stage=stage) from None
+        raise operation_error
