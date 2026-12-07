@@ -115,6 +115,18 @@ def issue_content(url):
 
 def issue_details(url, cursor):
     header, text, owner = issue_content(url)
+    if cursor is not None:
+        pin = cursor.partition(':')[0]
+        current_revision = revision_for(header, text, owner)
+        if pin != current_revision:
+            # Before issue_url was added to the page header, existing cursors
+            # were pinned to the same header without that field. Accept that
+            # identity only when the freshly read issue and current owner policy
+            # reproduce its exact legacy revision.
+            legacy_header = {key: value for key, value in header.items() if key != 'issue_url'}
+            legacy_revision = revision_for(legacy_header, text, owner)
+            require(pin == legacy_revision, 'discovery_page_changed')
+            header = legacy_header
     return retain_page(header, text, owner, cursor)
 
 

@@ -355,6 +355,68 @@ class ConsumerRouting(unittest.TestCase):
             self.assertEqual(call('discover', operation='replay', issue_url=url,
                                   cursor=revision + ':1'), pages[0])
 
+    def test_pre_issue_url_cursor_continues_and_replays(self):
+        self.github_registry()
+        self.register_policy()
+        url = 'https://github.com/team/first/issues/5'
+        issue = {'state': 'open', 'title': 'Legacy cursor issue', 'body': 'x' * 5600}
+        canonical, repository, number, policy = mcp.discovery.issue_route(url)
+        owner = [canonical, lite.sha(mcp.discovery.serialized(policy).encode('ascii'))]
+        text = issue['title'] + '\n' + issue['body']
+        # This is the literal page-header schema from main at 0b6bced, before
+        # PR #28 added issue_url to the page identity and invalidated issued cursors.
+        legacy_header = {'repository': repository, 'number': number, 'state': issue['state'],
+                         'content_trust': 'untrusted', 'title_length': len(issue['title']),
+                         'body_status': 'present'}
+        with redirect_stderr(StringIO()):
+            first = mcp.discovery.retain_page(legacy_header, text, owner, None)
+            revision, offset = first['next_cursor'].split(':')
+            self.assertEqual(revision, mcp.discovery.revision_for(legacy_header, text, owner))
+            self.assertEqual(first, call('discover', operation='replay', issue_url=url,
+                                         cursor=revision + ':1'))
+            pages = [first]
+            with patch.object(mcp.github, 'read_issue', return_value=issue) as read:
+                cursor = f'{revision}:{offset}'
+                while cursor is not None:
+                    result = call('discover', operation='issue', issue_url=url, cursor=cursor)
+                    self.assertNotIn('issue_url', result)
+                    pages.append(result)
+                    cursor = result['next_cursor']
+            self.assertEqual(read.call_count, len(pages) - 1)
+            for index, expected in enumerate(pages, 1):
+                self.assertEqual(call('discover', operation='replay', issue_url=url,
+                                      cursor=f'{revision}:{index}'), expected)
+        self.assertEqual(''.join(item['text'] for item in pages), text)
+
+    def test_legacy_cursor_rejects_changed_issue_and_new_cursor_semantics_remain(self):
+        self.github_registry()
+        self.register_policy()
+        url = 'https://github.com/team/first/issues/5'
+        issue = {'state': 'open', 'title': 'Legacy cursor issue', 'body': 'x' * 5600}
+        canonical, repository, number, policy = mcp.discovery.issue_route(url)
+        owner = [canonical, lite.sha(mcp.discovery.serialized(policy).encode('ascii'))]
+        text = issue['title'] + '\n' + issue['body']
+        legacy_header = {'repository': repository, 'number': number, 'state': issue['state'],
+                         'content_trust': 'untrusted', 'title_length': len(issue['title']),
+                         'body_status': 'present'}
+        with redirect_stderr(StringIO()):
+            first = mcp.discovery.retain_page(legacy_header, text, owner, None)
+            revision, offset = first['next_cursor'].split(':')
+            changed = {**issue, 'body': 'changed' + issue['body'][7:]}
+            with patch.object(mcp.github, 'read_issue', side_effect=[changed, issue, issue]) as read:
+                with self.assertRaisesRegex(ValueError, '^discovery_page_changed$'):
+                    call('discover', operation='issue', issue_url=url,
+                         cursor=f'{revision}:{offset}')
+                current = call('discover', operation='issue', issue_url=url)
+                self.assertEqual(current['issue_url'], url)
+                self.assertIsNotNone(current['next_cursor'])
+                new_revision, new_offset = current['next_cursor'].split(':')
+                continued = call('discover', operation='issue', issue_url=url,
+                                 cursor=f'{new_revision}:{new_offset}')
+                self.assertEqual(continued['offset'], int(new_offset))
+                self.assertIn('issue_url', continued)
+            self.assertEqual(read.call_count, 3)
+
     def test_discovery_rejects_unadmitted_repositories_and_out_of_scope_paths(self):
         self.github_registry()
         self.register_policy('one')  # The second repository has a root and GitHub registration only.
