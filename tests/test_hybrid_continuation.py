@@ -5,6 +5,7 @@ from io import StringIO
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,14 @@ import lite_profiles as bound
 
 
 class HybridHandoffTests(unittest.TestCase):
+    def _approve(self, request_sha, response):
+        synthetic_pwd = SimpleNamespace(
+            getpwuid=lambda uid: SimpleNamespace(pw_name='synthetic-test-owner'))
+        with redirect_stdout(StringIO()), \
+                patch.dict(sys.modules, {'pwd': synthetic_pwd}), \
+                patch.object(hybrid.os, 'getuid', return_value=4242, create=True):
+            return hybrid.approve(request_sha, response, lambda _: True)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -93,8 +102,7 @@ class HybridHandoffTests(unittest.TestCase):
     def test_owner_receipt_binds_exact_request_parent_and_intervention(self):
         request = self._request()
         response = self._response(request)
-        with redirect_stdout(StringIO()):
-            approved = hybrid.approve(request['request_sha256'], response, lambda _: True)
+        approved = self._approve(request['request_sha256'], response)
         checked = hybrid.validate_approval(request['request_sha256'], approved,
                                             approved['intervention_sha256'])
         self.assertEqual(checked['parent']['candidate_sha256'], approved['candidate_sha256'])
@@ -106,8 +114,7 @@ class HybridHandoffTests(unittest.TestCase):
     def test_registered_intervention_preserves_parent_lineage(self):
         request = self._request()
         response = self._response(request)
-        with redirect_stdout(StringIO()):
-            approval = hybrid.approve(request['request_sha256'], response, lambda _: True)
+        approval = self._approve(request['request_sha256'], response)
         parent_execution = json.loads((self.store / 'parent' / 'execution.json').read_text())
         checks = self.root / 'checks'
         checks.mkdir()
