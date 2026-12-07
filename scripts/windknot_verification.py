@@ -678,6 +678,12 @@ def check_profile(value):
             and type(profile.get('expected_tests')) is int
             and 1 <= profile['expected_tests'] <= 500,
             'repository_verifier_unavailable_or_unapproved')
+    if 'registry_fixtures' in profile:
+        from lite_literal_acceptance import registry_fixture_files
+        registry_fixture_files(profile['registry_fixtures'])
+        require(kind in ('python311-unittest-nested', 'python314-unittest-nested',
+                         'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped'),
+                'registry_fixtures_require_nested_profile')
     if kind in ('python311-unittest-nested', 'python314-unittest-nested',
                 'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped'):
         root = policy.validate_import_root(profile.get('import_root'))
@@ -2386,6 +2392,10 @@ def enrollment_proposal(root, url, runtime, scope=None, local_path=None, python3
                                 symbol_replacement=True, review_on_reject='stop')
     else:
         require(not allow_linux_windows_skips and not scoped_verification, 'test_exclusions_not_approved')
+    if proposed_scope is not None and 'registry_fixtures' in spec:
+        from lite_literal_acceptance import registry_fixture_files
+        registry_fixture_files(spec['registry_fixtures'])
+        verification['registry_fixtures'] = spec['registry_fixtures']
     result = {'status': 'proposal_only', 'authority': 'none', 'repository': identity,
             'root': str(root), 'issue_url': canonical, 'issue_number': number,
             'requirements': issue, 'requirements_sha256': digest(consumer.encode(issue)),
@@ -2524,11 +2534,15 @@ def validate_standing_policy(value):
         kind = profile.get('kind')
         common = {'kind', 'image', 'driver_sha256', 'expected_tests', 'import_root', 'module',
                   'source', 'inventory_driver_sha256', 'test_ids', 'regression_test_id', 'allowed_skips'}
+        optional_profile = {'registry_fixtures'} if 'registry_fixtures' in profile else set()
         scoped = kind == 'python314-unittest-scoped'
-        require(set(profile) == common | ({'integration_authority', 'symbol_replacement', 'review_on_reject'}
-                                          if scoped else set())
+        require(set(profile) == common | optional_profile |
+                ({'integration_authority', 'symbol_replacement', 'review_on_reject'} if scoped else set())
                 and kind in ('python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped'),
                 'invalid_standing_policy')
+        if optional_profile:
+            from lite_literal_acceptance import registry_fixture_files
+            registry_fixture_files(profile['registry_fixtures'])
         driver = PY314_REPOSITORY_DRIVER if scoped else PY314_WINDOWS_REPOSITORY_DRIVER
         inventory_driver = PY314_INVENTORY_DRIVER if scoped else PY314_WINDOWS_INVENTORY_DRIVER
         require(profile.get('image') == consumer.PY314_REPOSITORY_IMAGE
@@ -2632,6 +2646,11 @@ def standing_mission_fits(policy_value, discovery, proposal):
     review = capability_value['review']
     limits = policy_value['resource_limits']
     verification = capability_value.get('verification', {})
+    if ('registry_fixtures' in verification) != ('registry_fixtures' in spec):
+        return False
+    if 'registry_fixtures' in verification and encode(verification['registry_fixtures']) != encode(
+            spec['registry_fixtures']):
+        return False
     base = (discovery['repository'] in policy_value['repositories']
             and {'source': spec['source'], 'symbol': spec['symbol']} in policy_value['engineering_scope']
             and capability_value['engineer_digest'] == policy_value['model_roles']['engineer']
