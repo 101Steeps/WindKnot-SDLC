@@ -337,6 +337,8 @@ class ConsumerRouting(unittest.TestCase):
                     task.start('implementation', None)
                 run.assert_not_called()
 
+    @unittest.skipIf(os.environ.get('WINDKNOT_CI_PY314_FIXTURE') == '1',
+                    'synthetic CI fixture mode does not provision the owner-local Git evaluator image')
     @unittest.skipUnless(os.environ.get('WINDKNOT_DOCKER_SLICE') == '1',
                          'enable explicitly with WINDKNOT_DOCKER_SLICE=1')
     def test_git_patch_baseline_red_preflight_real_docker(self):
