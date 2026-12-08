@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from lite_mission import MODEL as ENGINEERING_MODEL, Ollama, strict_json
 from windknot_store import (BACKEND, COMMIT, CONFIG, SCHEMA, SHA256, Blocked, Store, atomic_json,
-                            digest, local_changes, lock, plain, read_json, require_candidate)
+                            digest, encode, local_changes, lock, plain, read_json, require_candidate)
 
 
 OPENCODE = '2.4.2'
@@ -175,6 +175,120 @@ class Runtime:
                         {'time': now, 'event': event, **fields})
         except OSError:
             print('WindKnot event log unavailable.', file=sys.stderr)
+
+    def event_required(self, event, **fields):
+        """Persist mandatory audit evidence or fail the lifecycle closed."""
+        now = datetime.now(timezone.utc).isoformat(timespec='microseconds')
+        directory = self.home / 'events'
+        try:
+            plain(self.home, stat.S_ISDIR)
+            directory.mkdir(exist_ok=True)
+            plain(directory, stat.S_ISDIR)
+            payload = {'time': now, 'event': event, **fields}
+            if len(encode(payload)) > 16384:
+                raise Blocked('runtime_event_size_invalid')
+            for _ in range(3):
+                path = directory / (now.replace(':', '-') + '-' + uuid4().hex + '.json')
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    break
+            else:
+                raise Blocked('runtime_event_path_collision')
+            atomic_json(path, payload)
+            plain(path, stat.S_ISREG)
+        except Blocked as error:
+            raise Blocked(str(error) if str(error).isidentifier()
+                          else 'runtime_event_log_unavailable') from None
+        except (OSError, ValueError, TypeError):
+            raise Blocked('runtime_event_log_unavailable') from None
+
+    @staticmethod
+    def retry_summary(run):
+        server = getattr(run, '__self__', None)
+        env = getattr(server, 'env', None)
+        if not isinstance(env, dict):
+            raise Blocked('retry_summary_session_unavailable')
+        challenge = env.get('LITE_STARTUP_CHALLENGE')
+        receipts = env.get('LITE_STARTUP_RECEIPTS')
+        if (not isinstance(challenge, str) or not re.fullmatch(r'[a-f0-9]{32}', challenge)
+                or not isinstance(receipts, str)):
+            raise Blocked('retry_summary_session_unavailable')
+        try:
+            temp = Path(env['TEMP']).resolve(strict=True)
+            temporary = Path(env['TMP']).resolve(strict=True)
+            directory = Path(receipts).resolve(strict=True)
+            plain(temp, stat.S_ISDIR)
+            plain(directory, stat.S_ISDIR)
+            if (temp != temporary or temp.name != 'tmp' or directory.parent != temp.parent
+                    or not directory.name.startswith('mcp-')):
+                raise Blocked('retry_summary_session_path_invalid')
+            path = directory / 'invalid-call-ledger.json'
+            plain(path, stat.S_ISREG)
+            if path.stat().st_size > 8192:
+                raise Blocked('retry_summary_size_invalid')
+            ledger = read_json(path)
+        except Blocked:
+            raise
+        except (KeyError, OSError, ValueError, TypeError, RecursionError):
+            raise Blocked('retry_summary_unavailable') from None
+        launch_id = digest(bytes.fromhex(challenge))
+        if (not isinstance(ledger, dict)
+                or ledger.keys() != {'schema', 'challenge_sha256', 'failed_total', 'uncertain',
+                                    'uncertain_reason', 'terminal_reason', 'entries', 'pending',
+                                    'completed'}
+                or ledger.get('schema') != 1 or ledger.get('challenge_sha256') != launch_id
+                or type(ledger.get('failed_total')) is not int
+                or not 0 <= ledger['failed_total'] <= 6
+                or type(ledger.get('uncertain')) is not bool
+                or not isinstance(ledger.get('entries'), list)
+                or len(ledger['entries']) > 6
+                or not isinstance(ledger.get('pending'), list)
+                or len(ledger['pending']) > 64
+                or not isinstance(ledger.get('completed'), list)
+                or len(ledger['completed']) > 64
+                or len(ledger['pending']) + len(ledger['completed']) > 64):
+            raise Blocked('retry_summary_state_invalid')
+        total = 0
+        signatures = set()
+        for item in ledger['entries']:
+            if (not isinstance(item, dict)
+                    or item.keys() != {'signature', 'reason', 'occurrences'}
+                    or not isinstance(item.get('signature'), str)
+                    or not re.fullmatch(r'[a-f0-9]{64}', item['signature'])
+                    or item['signature'] in signatures
+                    or not isinstance(item.get('reason'), str)
+                    or not item['reason'].isidentifier()
+                    or type(item.get('occurrences')) is not int
+                    or not 1 <= item['occurrences'] <= 2):
+                raise Blocked('retry_summary_state_invalid')
+            signatures.add(item['signature'])
+            total += item['occurrences']
+        if (total != ledger['failed_total']
+                or any(not isinstance(item, str) or not re.fullmatch(r'[a-f0-9]{64}', item)
+                       for item in ledger['pending'] + ledger['completed'])
+                or len(set(ledger['pending'])) != len(ledger['pending'])
+                or len(set(ledger['completed'])) != len(ledger['completed'])
+                or set(ledger['pending']) & set(ledger['completed'])):
+            raise Blocked('retry_summary_state_invalid')
+        pending = len(ledger['pending'])
+        completed = len(ledger['completed'])
+        uncertain = ledger['uncertain'] or bool(pending)
+        uncertain_reason = ledger.get('uncertain_reason')
+        terminal_reason = ledger.get('terminal_reason')
+        if pending:
+            uncertain_reason = 'tool_execution_interrupted'
+            terminal_reason = 'tool_outcome_unknown'
+        if (uncertain_reason is not None and (not isinstance(uncertain_reason, str)
+                                               or not uncertain_reason.isidentifier())
+                or terminal_reason is not None and (not isinstance(terminal_reason, str)
+                                                     or not terminal_reason.isidentifier())):
+            raise Blocked('retry_summary_state_invalid')
+        return {'schema': 1, 'launch_id': launch_id, 'failed_total': ledger['failed_total'],
+                'uncertain': uncertain, 'uncertain_reason': uncertain_reason,
+                'terminal_reason': terminal_reason,
+                'entries': ledger['entries'], 'pending_count': pending,
+                'completed_count': completed}
 
     def log(self):
         for path in sorted((self.home / 'events').glob('*.json'))[-30:]:
@@ -411,12 +525,29 @@ class Runtime:
                           flush=True)
                     self.launch_summary()
                     print('Cloud escalation: separate owner approval required', flush=True)
+                    session_error = None
+                    outcome = None
                     try:
-                        outcome = run()
-                    except Exception:
-                        raise Blocked('managed_opencode_session_failed') from None
-                    if outcome != 0:
-                        raise Blocked('managed_opencode_session_failed')
+                        try:
+                            outcome = run()
+                        except Exception:
+                            session_error = Blocked('managed_opencode_session_failed')
+                        if outcome != 0:
+                            session_error = Blocked('managed_opencode_session_failed')
+                    finally:
+                        try:
+                            summary = self.retry_summary(run)
+                            self.event_required('invalid_call_retry_summary', commit=commit,
+                                                summary=summary)
+                        except Blocked as audit_error:
+                            if session_error is None:
+                                session_error = Blocked('retry_summary_persistence_failed')
+                            else:
+                                print('Retry summary persistence failed after session failure.',
+                                      file=sys.stderr)
+                                session_error.__cause__ = audit_error
+                    if session_error is not None:
+                        raise session_error
             except Blocked as error:
                 self.event('startup_or_session_blocked', commit=commit, reason=str(error))
                 raise

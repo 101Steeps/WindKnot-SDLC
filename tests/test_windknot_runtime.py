@@ -45,6 +45,7 @@ class RuntimeTests(unittest.TestCase):
         self.self_review = False
         self.bad_startup = False
         self.interactive = lambda: 0
+        self.launch_servers = []
 
     def repo(self, *args):
         return git(self.root, *args)
@@ -74,7 +75,33 @@ class RuntimeTests(unittest.TestCase):
             observation['tools'] = []
         self.observations.append((request['mode'], request['channel'], identity['commit'],
                                   Path(request['workspace'])))
-        yield observation, self.interactive
+        workspace = Path(request['workspace'])
+        temp = workspace / 'tmp'
+        receipts = workspace / 'mcp-retry-test'
+        temp.mkdir(exist_ok=True)
+        receipts.mkdir(exist_ok=True)
+        challenge = 'a' * 32
+        atomic_json(receipts / 'invalid-call-ledger.json', {
+            'schema': 1, 'challenge_sha256': digest(bytes.fromhex(challenge)),
+            'failed_total': 0, 'uncertain': False, 'uncertain_reason': None,
+            'terminal_reason': None, 'entries': [], 'pending': [], 'completed': [],
+        })
+
+        class SyntheticServer:
+            env = {'LITE_STARTUP_CHALLENGE': challenge,
+                   'LITE_STARTUP_RECEIPTS': str(receipts),
+                   'TEMP': str(temp), 'TMP': str(temp)}
+
+            def run(inner_self):
+                return self.interactive()
+
+        server = SyntheticServer()
+        self.launch_servers.append(server)
+        try:
+            yield observation, server.run
+        finally:
+            shutil.rmtree(receipts)
+            shutil.rmtree(temp)
 
     @contextmanager
     def synthetic_integrations(self):
@@ -207,6 +234,58 @@ class RuntimeTests(unittest.TestCase):
             atomic_json(self.home / 'policy.json', {**self.policy, 'required_checks': ['different']})
             with self.assertRaisesRegex(Blocked, 'approved_release_policy_changed'):
                 self.runtime.launch('stable', None)
+
+    def test_launch_retains_retry_summary_before_session_receipts_are_removed(self):
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            self.runtime.launch('stable', None)
+        records = [read_json(path) for path in (self.home / 'events').glob('*.json')
+                   if read_json(path).get('event') == 'invalid_call_retry_summary']
+        self.assertEqual(len(records), 1)
+        summary = records[0]['summary']
+        self.assertEqual(summary['failed_total'], 0)
+        self.assertFalse(summary['uncertain'])
+        self.assertEqual(summary['pending_count'], 0)
+        workspace = self.home / 'workspaces' / 'stable' / self.first
+        self.assertFalse((workspace / 'mcp-retry-test').exists())
+        self.assertFalse((workspace / 'tmp').exists())
+        self.assertEqual(summary['launch_id'], digest(bytes.fromhex('a' * 32)))
+
+    def test_completed_mutation_is_audited_without_marking_session_uncertain(self):
+        def completed_mutation():
+            server = self.launch_servers[-1]
+            receipt = Path(server.env['LITE_STARTUP_RECEIPTS']) / 'invalid-call-ledger.json'
+            ledger = read_json(receipt)
+            ledger['completed'] = ['c' * 64]
+            atomic_json(receipt, ledger)
+            return 0
+
+        self.interactive = completed_mutation
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            self.runtime.launch('stable', None)
+        records = [read_json(path) for path in (self.home / 'events').glob('*.json')
+                   if read_json(path).get('event') == 'invalid_call_retry_summary']
+        summary = records[-1]['summary']
+        self.assertFalse(summary['uncertain'])
+        self.assertEqual(summary['completed_count'], 1)
+
+    def test_launch_fails_closed_on_retry_summary_write_failure_and_preserves_session_error(self):
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            with patch.object(self.runtime, 'event_required',
+                              side_effect=Blocked('runtime_event_log_unavailable')):
+                with self.assertRaisesRegex(Blocked, '^retry_summary_persistence_failed$'):
+                    self.runtime.launch('stable', None)
+
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            self.interactive = lambda: 1
+            with patch.object(self.runtime, 'event_required',
+                              side_effect=Blocked('runtime_event_log_unavailable')):
+                with self.assertRaisesRegex(Blocked, '^managed_opencode_session_failed$') as raised:
+                    self.runtime.launch('stable', None)
+        self.assertIsInstance(raised.exception.__cause__, Blocked)
 
     def test_adapter_must_be_separately_installed_and_hash_pinned(self):
         adapter = self.home / 'integrations' / 'startup.py'
