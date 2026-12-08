@@ -251,6 +251,133 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse((workspace / 'tmp').exists())
         self.assertEqual(summary['launch_id'], digest(bytes.fromhex('a' * 32)))
 
+    def test_clean_session_prints_and_persists_hash_bound_incomplete_report(self):
+        import json
+
+        with self.synthetic_integrations() as output:
+            self.runtime.qualify(self.first, promote=True)
+            self.runtime.launch('stable', None)
+        events = [read_json(path) for path in (self.home / 'events').glob('*.json')]
+        record = next(item for item in events if item.get('event') == 'managed_session_outcome')
+        report = record['report']
+        self.assertEqual(report['state'], 'INCOMPLETE')
+        self.assertEqual(report['message'],
+                         'INCOMPLETE: task completion unverified; termination unknown')
+        self.assertEqual(report['termination_reason'], 'unknown')
+        self.assertEqual(report['activity'], 'unknown')
+        self.assertEqual(report['retrieval'], 'unknown')
+        self.assertEqual(report['task_completion'], 'unverified')
+        self.assertEqual(report['review'], 'pending')
+        self.assertEqual(report['integration'], 'not_applied')
+        self.assertEqual(report['process_exit_code'], 0)
+        self.assertEqual(record['report_sha256'], digest(wk.encode(report)))
+        lines = [line for line in output.getvalue().splitlines() if line.startswith('{')]
+        printed = next(json.loads(line) for line in lines
+                       if 'managed_session_outcome' in line)
+        self.assertEqual(printed['managed_session_outcome'], report)
+        self.assertEqual(printed['report_sha256'], record['report_sha256'])
+        self.assertNotIn('accepted', report)
+        self.assertNotIn('candidate_ready_for_review', report.values())
+
+    def test_session_failure_prints_and_persists_fixed_blocked_report(self):
+        import json
+
+        with self.synthetic_integrations() as output:
+            self.runtime.qualify(self.first, promote=True)
+            self.interactive = lambda: 7
+            with self.assertRaisesRegex(Blocked, '^managed_opencode_session_failed$'):
+                self.runtime.launch('stable', None)
+            def fail_with_private_detail():
+                raise RuntimeError('private provider output must not be copied')
+
+            self.interactive = fail_with_private_detail
+            with self.assertRaisesRegex(Blocked, '^managed_opencode_session_failed$'):
+                self.runtime.launch('stable', None)
+            def interrupt_with_private_detail():
+                raise KeyboardInterrupt('sensitive Ctrl-C detail')
+
+            self.interactive = interrupt_with_private_detail
+            with self.assertRaisesRegex(Blocked, '^managed_opencode_session_interrupted$'):
+                self.runtime.launch('stable', None)
+        records = [read_json(path) for path in (self.home / 'events').glob('*.json')
+                   if read_json(path).get('event') == 'managed_session_outcome']
+        self.assertEqual(len(records), 3)
+        self.assertEqual({item['report']['process_exit_code'] for item in records}, {7, None})
+        self.assertTrue(all(item['report']['state'] == 'BLOCKED'
+                            and item['report']['termination_reason'] == 'unknown'
+                            for item in records))
+        self.assertCountEqual([item['report']['reason'] for item in records], [
+            'managed_opencode_session_failed', 'managed_opencode_session_failed',
+            'managed_opencode_session_interrupted'])
+        printed = [json.loads(line) for line in output.getvalue().splitlines()
+                   if 'managed_session_outcome' in line]
+        self.assertEqual({item['report_sha256'] for item in printed},
+                         {item['report_sha256'] for item in records})
+        self.assertNotIn('private provider output', output.getvalue())
+        self.assertNotIn('sensitive Ctrl-C detail', output.getvalue())
+
+    def test_retry_terminal_or_uncertain_state_blocks_session_outcome(self):
+        scenarios = (
+            ('terminal', {'failed_total': 2,
+                          'entries': [{'signature': 'a' * 64,
+                                      'reason': 'invalid_tool_arguments', 'occurrences': 2}],
+                          'terminal_reason': 'repeated_invalid_call_invalid_tool_arguments'},
+             'repeated_invalid_call_invalid_tool_arguments'),
+            ('uncertain', {'uncertain': True, 'uncertain_reason': 'tool_execution_interrupted',
+                           'terminal_reason': 'tool_outcome_unknown'}, 'tool_outcome_unknown'),
+        )
+        for name, changes, reason in scenarios:
+            with self.subTest(name=name), self.synthetic_integrations() as output:
+                self.runtime.qualify(self.first, promote=True)
+
+                def interrupted_or_terminal():
+                    server = self.launch_servers[-1]
+                    path = Path(server.env['LITE_STARTUP_RECEIPTS']) / 'invalid-call-ledger.json'
+                    ledger = read_json(path)
+                    ledger.update(changes)
+                    atomic_json(path, ledger)
+                    return 0
+
+                self.interactive = interrupted_or_terminal
+                with self.assertRaisesRegex(Blocked, '^' + reason + '$'):
+                    self.runtime.launch('stable', None)
+                record = next(read_json(path) for path in (self.home / 'events').glob('*.json')
+                              if read_json(path).get('event') == 'managed_session_outcome')
+                self.assertEqual(record['report']['state'], 'BLOCKED')
+                self.assertEqual(record['report']['reason'], reason)
+                self.assertEqual(record['report']['termination_reason'], 'unknown')
+                self.assertIn('managed_session_outcome', output.getvalue())
+
+    def test_six_step_count_is_never_used_as_termination_reason(self):
+        report = wk.Runtime.session_outcome_report(
+            self.first, 0, None, {'failed_total': 0, 'uncertain': False,
+                                  'terminal_reason': None, 'step_count': 6})
+        self.assertEqual(report['state'], 'INCOMPLETE')
+        self.assertEqual(report['termination_reason'], 'unknown')
+        self.assertEqual(report['reason'], 'task_completion_unverified')
+
+    def test_outcome_event_failure_does_not_print_incomplete_success(self):
+        with self.synthetic_integrations() as output:
+            self.runtime.qualify(self.first, promote=True)
+            event_required = self.runtime.event_required
+
+            def fail_outcome_event(event, **fields):
+                if event == 'managed_session_outcome':
+                    raise Blocked('runtime_event_log_unavailable')
+                return event_required(event, **fields)
+
+            with patch.object(self.runtime, 'event_required', side_effect=fail_outcome_event):
+                with self.assertRaisesRegex(Blocked, '^managed_session_outcome_persistence_failed$'):
+                    self.runtime.launch('stable', None)
+                self.interactive = lambda: 7
+                with self.assertRaisesRegex(Blocked, '^managed_opencode_session_failed$') as raised:
+                    self.runtime.launch('stable', None)
+        self.assertIsInstance(raised.exception.__cause__, Blocked)
+        self.assertEqual(str(raised.exception.__cause__), 'runtime_event_log_unavailable')
+        self.assertNotIn('INCOMPLETE: task completion unverified', output.getvalue())
+        self.assertFalse(any(read_json(path).get('event') == 'managed_session_outcome'
+                             for path in (self.home / 'events').glob('*.json')))
+
     def test_completed_mutation_is_audited_without_marking_session_uncertain(self):
         def completed_mutation():
             server = self.launch_servers[-1]
@@ -271,12 +398,15 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(summary['completed_count'], 1)
 
     def test_launch_fails_closed_on_retry_summary_write_failure_and_preserves_session_error(self):
-        with self.synthetic_integrations():
+        with self.synthetic_integrations() as output:
             self.runtime.qualify(self.first, promote=True)
             with patch.object(self.runtime, 'event_required',
                               side_effect=Blocked('runtime_event_log_unavailable')):
                 with self.assertRaisesRegex(Blocked, '^retry_summary_persistence_failed$'):
                     self.runtime.launch('stable', None)
+        self.assertNotIn('INCOMPLETE: task completion unverified', output.getvalue())
+        self.assertFalse(any(read_json(path).get('event') == 'managed_session_outcome'
+                             for path in (self.home / 'events').glob('*.json')))
 
         with self.synthetic_integrations():
             self.runtime.qualify(self.first, promote=True)
