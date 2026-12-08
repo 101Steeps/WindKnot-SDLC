@@ -304,6 +304,79 @@ class ScriptedReviewer:
                 'prompt_eval_count': 10, 'eval_count': 10}
 
 
+class ExternalReviewReportTests(unittest.TestCase):
+    def setUp(self):
+        self.expected = {
+            'issue_url': 'https://github.com/example/fixture/issues/7', 'issue_number': 7,
+            'requirements_sha256': '1' * 64, 'admission_sha256': '2' * 64,
+            'scope_sha256': '3' * 64, 'candidate_sha256': '4' * 64,
+            'verification_sha256': '5' * 64,
+            'reviewer_contract_sha256': digest(delivery.EXTERNAL_REVIEW_CONTRACT),
+        }
+        self.report = {
+            'schema_version': 1, **self.expected,
+            'reviewer_claim': {'provider': 'codex', 'identity': '/root/reviewer',
+                                'model_identifier': None, 'fresh_context': True},
+            'verdict': 'accept', 'findings': [],
+        }
+
+    def test_structured_report_must_match_recorded_mission_and_reviewer_contract(self):
+        allowed = ['example.py', 'tests/test_regression.py']
+        self.assertEqual(delivery.validate_external_review_report(self.report, self.expected, allowed),
+                         self.report)
+        invalid = [
+            {**self.report, 'unsupported_completion': 'delivered'},
+            {**self.report, 'schema_version': True},
+            {**self.report, 'candidate_sha256': '0' * 64},
+            {**self.report, 'issue_number': 8},
+            {**self.report, 'reviewer_claim': {**self.report['reviewer_claim'],
+                                               'identity': '../../candidate.py'}},
+            {**self.report, 'reviewer_claim': {**self.report['reviewer_claim'], 'fresh_context': 1}},
+            {**self.report, 'findings': [{'id': 'scope', 'paths': ['unapproved.py'], 'detail': 'Out of scope.'}],
+             'verdict': 'reject'},
+            {**self.report, 'findings': [{'id': 'scope', 'paths': ['example.py'], 'detail': 'Finding.'}],
+             'verdict': 'accept'},
+            {**self.report, 'findings': [
+                {'id': 'same', 'paths': ['example.py'], 'detail': 'First.'},
+                {'id': 'same', 'paths': ['example.py'], 'detail': 'Duplicate.'}], 'verdict': 'reject'},
+        ]
+        for report in invalid:
+            with self.subTest(report=report):
+                with self.assertRaises(ValueError):
+                    delivery.validate_external_review_report(report, self.expected, allowed)
+
+    def test_external_report_parser_rejects_malformed_and_duplicate_json(self):
+        encoded = json.dumps(self.report, separators=(',', ':')).encode()
+        self.assertEqual(delivery.parse_external_review_report(encoded), self.report)
+        for malformed in (b'{"schema_version":1', b'{"schema_version":1,"schema_version":1}',
+                          b'Verdict: ACCEPT\nreviewer=/root/reviewer'):
+            with self.subTest(report=malformed[:40]):
+                reason = ('legacy_review_evidence_read_only'
+                          if not malformed.lstrip().startswith((b'{', b'['))
+                          else 'external_review_invalid')
+                with self.assertRaisesRegex(ValueError, reason):
+                    delivery.parse_external_review_report(malformed)
+
+    def test_legacy_external_review_receipts_remain_readable_but_non_authorizing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = delivery.IssueRun(Path(temporary), self.expected['issue_url'], 'legacy-runtime')
+            proposal = {'version': 1, 'candidate_sha256': self.expected['candidate_sha256'],
+                        'review': {'path': '/retained/external-review.md', 'verdict': 'accept'}}
+            original = delivery.encode(proposal) + b'\n'
+            fingerprint = digest(original)
+            continuation = run.directory / 'continuations' / fingerprint
+            continuation.mkdir(parents=True)
+            path = continuation / 'proposal.json'
+            path.write_bytes(original)
+            fingerprint = digest(original)
+            result = delivery.external_resume(run, fingerprint)
+            self.assertEqual(result, {'status': 'BLOCKED', 'reason': 'legacy_review_evidence_read_only',
+                                      'proposal_sha256': digest(original)})
+            self.assertEqual(path.read_bytes(), original)
+            with self.assertRaisesRegex(ValueError, 'legacy_review_evidence_read_only'):
+                delivery.external_approve(run, proposal, lambda _: self.fail('legacy approval prompt'))
+
+
 @unittest.skipUnless(os.environ.get('WINDKNOT_DOCKER_SLICE') == '1',
                      'explicit trusted host real-Docker slice')
 class DeliveryIntegrationTests(unittest.TestCase):
@@ -745,12 +818,22 @@ class DeliveryIntegrationTests(unittest.TestCase):
             self.assertFalse((self.home / 'worktrees').exists())
             original_state = (run.directory / 'state.json').read_bytes()
             original_review = (run.directory / 'review-0.json').read_bytes()
-            report = self.base / 'external-review.md'
-            report.write_text('Verdict: ACCEPT\n/root/independent_review\n'
-                              'exact model identifier unavailable\n' + outcome['candidate_sha256'])
+            state, _ = delivery.document(run.directory / 'state.json')
+            value, _ = delivery.capability(self.home, run.runtime)
+            with delivery.configuration(self.home, value):
+                _, task = delivery.github.resolve(run.url)
+                expected = delivery.external_review_expectations(run.url, state, task)
+            report_value = {'schema_version': 1, **expected,
+                            'reviewer_claim': {'provider': 'codex', 'identity': '/root/independent_review',
+                                               'model_identifier': None, 'fresh_context': True},
+                            'verdict': 'accept', 'findings': []}
+            report = self.base / 'external-review.json'
+            atomic_json(report, report_value)
             runtime_identity = {'commit': 'a' * 40, 'source_sha256': 'c' * 64}
             with patch.object(delivery.Store, 'load', return_value=(runtime_identity, lite.ROOT)):
                 proposal = delivery.external_proposal(run, 'a' * 40, report)
+                self.assertEqual(proposal['review']['report'], report_value)
+                self.assertIs(proposal['review']['reviewer_identity_authenticated'], False)
                 delivery.resolve_mission(run, 'abandoned', lambda _: True)
                 with self.assertRaisesRegex(ValueError, 'mission_already_resolved'):
                     delivery.external_proposal(run, 'a' * 40, report)
