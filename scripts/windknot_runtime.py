@@ -32,6 +32,52 @@ DEPENDENCIES = {
     'qualification': 'qualification_adapter_missing_or_unapproved_see_issues_5_and_8',
 }
 
+SESSION_FAILURE_STAGES = frozenset({
+    'runtime_preflight', 'session_open', 'client_run', 'client_exit',
+    'tool_execution', 'retry_summary_persistence', 'outcome_persistence',
+    'session_cleanup',
+})
+SESSION_FAILURE_CATEGORIES = frozenset({
+    'blocked', 'interrupted', 'timeout', 'os_error', 'subprocess_error',
+    'value_error', 'type_error', 'key_error', 'runtime_error', 'other',
+    'nonzero_exit',
+})
+
+def exception_category(error):
+    """Return a fixed diagnostic class without retaining exception text."""
+    if isinstance(error, Blocked):
+        return 'blocked'
+    if isinstance(error, KeyboardInterrupt):
+        return 'interrupted'
+    if isinstance(error, subprocess.TimeoutExpired):
+        return 'timeout'
+    if isinstance(error, OSError):
+        return 'os_error'
+    if isinstance(error, subprocess.SubprocessError):
+        return 'subprocess_error'
+    if isinstance(error, ValueError):
+        return 'value_error'
+    if isinstance(error, TypeError):
+        return 'type_error'
+    if isinstance(error, KeyError):
+        return 'key_error'
+    if isinstance(error, RuntimeError):
+        return 'runtime_error'
+    return 'other'
+
+def blocked_failure_stage(error):
+    """Map fixed public blockers to a bounded lifecycle boundary."""
+    reason = str(error)
+    if reason == 'managed_session_cleanup_failed':
+        return 'session_cleanup'
+    if reason == 'retry_summary_persistence_failed':
+        return 'retry_summary_persistence'
+    if reason == 'managed_session_outcome_persistence_failed':
+        return 'outcome_persistence'
+    if reason.startswith('opencode_'):
+        return 'session_open'
+    return 'runtime_preflight'
+
 
 def is_sha(value):
     return isinstance(value, str) and SHA256.fullmatch(value) is not None
@@ -303,12 +349,18 @@ class Runtime:
                 'completed_count': completed}
 
     @staticmethod
-    def session_outcome_report(commit, exit_code, session_failure, summary):
+    def session_outcome_report(commit, exit_code, session_failure, summary,
+                               failure_stage=None, failure_category=None):
         """Describe only what the managed session can prove after its CLI exits."""
         if type(exit_code) is not int:
             exit_code = None
         failure = (session_failure if isinstance(session_failure, str)
                    and session_failure.isidentifier() else None)
+        if not isinstance(failure_stage, str) or failure_stage not in SESSION_FAILURE_STAGES:
+            failure_stage = None
+        if (not isinstance(failure_category, str)
+                or failure_category not in SESSION_FAILURE_CATEGORIES):
+            failure_category = None
         retry_reason = summary.get('terminal_reason')
         if not retry_reason and summary.get('uncertain'):
             retry_reason = summary.get('uncertain_reason') or 'tool_outcome_unknown'
@@ -321,7 +373,9 @@ class Runtime:
         message = ('INCOMPLETE: task completion unverified; termination unknown'
                    if state == 'INCOMPLETE' else 'BLOCKED: ' + reason)
         return {'schema': 1, 'commit': commit, 'process_exit_code': exit_code,
-                'session_failure': failure, 'state': state, 'reason': reason, 'message': message,
+                'session_failure': failure, 'failure_stage': failure_stage,
+                'failure_category': failure_category,
+                'state': state, 'reason': reason, 'message': message,
                 'retry_summary_sha256': digest(encode(summary)),
                 'termination_reason': 'unknown', 'activity': 'unknown',
                 'retrieval': 'unknown', 'task_completion': 'unverified',
@@ -601,6 +655,8 @@ class Runtime:
                     raise Blocked('stale_session_requires_reconciliation')
                 identity, source, policy = self.select(channel, commit)
             commit = identity['commit']
+            failure_stage = None
+            failure_category = None
             try:
                 workspace = self.home / 'workspaces' / channel / commit
                 with self.open_session(channel, identity, source, policy, workspace, 'launch',
@@ -618,11 +674,17 @@ class Runtime:
                     try:
                         try:
                             outcome = run()
-                        except KeyboardInterrupt:
+                        except KeyboardInterrupt as error:
+                            failure_stage = 'client_run'
+                            failure_category = exception_category(error)
                             session_error = Blocked('managed_opencode_session_interrupted')
-                        except Exception:
+                        except Exception as error:
+                            failure_stage = 'client_run'
+                            failure_category = exception_category(error)
                             session_error = Blocked('managed_opencode_session_failed')
                         if session_error is None and (type(outcome) is not int or outcome != 0):
+                            failure_stage = 'client_exit'
+                            failure_category = 'nonzero_exit'
                             session_error = Blocked('managed_opencode_session_failed')
                     finally:
                         try:
@@ -632,22 +694,30 @@ class Runtime:
                             summary_persisted = True
                         except Blocked as audit_error:
                             if session_error is None:
+                                failure_stage = 'retry_summary_persistence'
+                                failure_category = exception_category(audit_error)
                                 session_error = Blocked('retry_summary_persistence_failed')
                             else:
                                 print('Retry summary persistence failed after session failure.',
                                       file=sys.stderr)
                                 session_error.__cause__ = audit_error
                     if summary is not None and summary_persisted:
+                        if session_error is None and (summary.get('terminal_reason')
+                                                      or summary.get('uncertain')):
+                            failure_stage = 'tool_execution'
+                            failure_category = 'blocked'
                         report = self.session_outcome_report(
                             commit, outcome,
                             str(session_error) if session_error is not None else None,
-                            summary)
+                            summary, failure_stage, failure_category)
                         report_sha256 = digest(encode(report))
                         try:
                             self.event_required('managed_session_outcome', report=report,
                                                 report_sha256=report_sha256)
                         except Blocked as audit_error:
                             if session_error is None:
+                                failure_stage = 'outcome_persistence'
+                                failure_category = exception_category(audit_error)
                                 session_error = Blocked('managed_session_outcome_persistence_failed')
                             else:
                                 print('Session outcome report persistence failed after session failure.',
@@ -662,7 +732,16 @@ class Runtime:
                     if session_error is not None:
                         raise session_error
             except Blocked as error:
-                self.event('startup_or_session_blocked', commit=commit, reason=str(error))
+                # A later cleanup failure is its own lifecycle event, even when a
+                # client failure was already recorded in the managed outcome.
+                if str(error) == 'managed_session_cleanup_failed':
+                    stage = 'session_cleanup'
+                    category = 'blocked'
+                else:
+                    stage = failure_stage or blocked_failure_stage(error)
+                    category = failure_category or exception_category(error)
+                self.event('startup_or_session_blocked', commit=commit, reason=str(error),
+                           failure_stage=stage, failure_category=category)
                 raise
             finally:
                 marker.unlink(missing_ok=True)
