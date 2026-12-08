@@ -327,12 +327,39 @@ class Runtime:
     def running(self, channel):
         try:
             with self.session_lock(channel):
-                return None
+                return self.stale_session_marker(channel)
         except Blocked:
             try:
                 return read_json(self.running_path(channel))
             except FileNotFoundError:
                 return {'state': 'starting'}
+
+    def stale_session_marker(self, channel):
+        """Return only a safe marker summary when no process owns the channel lock."""
+        marker = self.running_path(channel)
+        result = {'state': 'stale', 'reason': 'stale_session_requires_reconciliation'}
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return result
+        if (not stat.S_ISREG(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or info.st_size > 4096):
+            return result
+        try:
+            with marker.open('rb') as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                return result
+            value = strict_json(raw.decode('utf-8'))
+            if (isinstance(value, dict) and set(value) == {'commit'}
+                    and isinstance(value['commit'], str) and COMMIT.fullmatch(value['commit'])):
+                result['commit'] = value['commit']
+        except (Blocked, OSError, ValueError, TypeError, KeyError):
+            pass
+        return result
 
     def status(self, *, headless=False):
         with self.state_lock():
@@ -344,8 +371,12 @@ class Runtime:
             print('Previous approved:', previous['identity']['commit'] if previous else 'none')
             for channel, session in running.items():
                 if session:
-                    print(f'Running {channel}:', session.get('commit', 'starting'),
-                          '| MCP verified' if session.get('commit') else '| awaiting preflight')
+                    if session.get('state') == 'stale':
+                        print(f'Stale {channel} session marker:', session.get('commit', 'unknown'),
+                              '| reconciliation required')
+                    else:
+                        print(f'Running {channel}:', session.get('commit', 'starting'),
+                              '| MCP verified' if session.get('commit') else '| awaiting preflight')
             if not any(running.values()):
                 print('Running: none')
             if headless:
@@ -539,7 +570,8 @@ class Runtime:
             marker = self.running_path(channel)
             with self.state_lock():
                 session.enter_context(self.session_lock(channel))
-                marker.unlink(missing_ok=True)
+                if self.stale_session_marker(channel) is not None:
+                    raise Blocked('stale_session_requires_reconciliation')
                 identity, source, policy = self.select(channel, commit)
             commit = identity['commit']
             try:
