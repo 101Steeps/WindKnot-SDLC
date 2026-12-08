@@ -309,7 +309,7 @@ class ConsumerRouting(unittest.TestCase):
              'discover_missing_argument_path'),
             ({'operation': 'replay', 'issue_url': url}, 'discover_missing_argument_cursor'),
             ({'operation': 'tree', 'repository': 'one', 'scope': 'value-scope', 'path': 'module.py'},
-             'discover_unsupported_argument_path'),
+             'discover_unsupported_argument'),
             ({'operation': 'issue'}, 'discover_missing_issue_selector'),
             ({'operation': 'issue', 'repository_id': 'one'}, 'discover_missing_argument_issue_number'),
             ({'operation': 'issue', 'issue_number': 5}, 'discover_missing_argument_repository_id'),
@@ -412,7 +412,7 @@ class ConsumerRouting(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, '^retry_ledger_state_invalid$'):
             guard._read()
 
-    def test_invalid_call_ledger_marks_post_dispatch_failure_unknown_without_retry(self):
+    def test_read_only_discovery_error_releases_reservation_and_allows_later_call(self):
         guard = self.retry_guard('d' * 32)
         arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
         def fail_after_dispatch():
@@ -420,9 +420,59 @@ class ConsumerRouting(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^unknown_repository$'):
             self.run_guarded_discovery(guard, arguments, fail_after_dispatch)
         self.assertEqual(guard.summary()['failed_total'], 0)
+        self.assertFalse(guard.summary()['uncertain'])
+        self.assertEqual(self.run_guarded_discovery(guard, arguments,
+                                                   lambda: {'status': 'success'}),
+                         {'status': 'success'})
+
+    def test_ordinary_runtime_discovery_error_releases_reservation_without_leaking_text(self):
+        guard = self.retry_guard('c' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        with self.assertRaisesRegex(ValueError, '^operation_unavailable$'):
+            self.run_guarded_discovery(
+                guard, arguments,
+                lambda: (_ for _ in ()).throw(RuntimeError('private backend diagnostic')))
+        summary = guard.summary()
+        self.assertFalse(summary['uncertain'])
+        self.assertEqual(summary['pending_count'], 0)
+        self.assertEqual(self.run_guarded_discovery(guard, arguments,
+                                                   lambda: {'status': 'success'}),
+                         {'status': 'success'})
+        self.assertNotIn('private backend diagnostic', json.dumps(summary))
+
+    def test_post_dispatch_mutation_error_remains_fail_closed(self):
+        guard = self.retry_guard('a' * 32)
+        arguments = {'proposal': 'proposal-one'}
+        with self.assertRaisesRegex(ValueError, '^mutation_result_unknown$'):
+            self.run_guarded_mutation(guard, 'progress', arguments,
+                                      lambda: (_ for _ in ()).throw(ValueError('mutation_result_unknown')))
         self.assertTrue(guard.summary()['uncertain'])
         with self.assertRaisesRegex(ValueError, '^tool_outcome_unknown$'):
-            self.run_guarded_discovery(guard, arguments, lambda: self.fail('replayed'))
+            self.run_guarded_mutation(guard, 'progress', arguments,
+                                      lambda: self.fail('mutation replayed'))
+
+    def test_unclassified_mutation_exception_remains_pending_and_fails_closed(self):
+        guard = self.retry_guard('b' * 32)
+        arguments = {'proposal': 'proposal-one'}
+        with self.assertRaisesRegex(RuntimeError, 'private mutation error'):
+            self.run_guarded_mutation(
+                guard, 'progress', arguments,
+                lambda: (_ for _ in ()).throw(RuntimeError('private mutation error')))
+        self.assertEqual(guard.summary()['pending_count'], 0)
+        self.assertTrue(guard.summary()['uncertain'])
+        with self.assertRaisesRegex(ValueError, '^tool_outcome_unknown$'):
+            self.run_guarded_mutation(guard, 'progress', arguments,
+                                      lambda: self.fail('mutation replayed'))
+
+    def test_unknown_discovery_argument_name_is_not_exposed_in_diagnostic(self):
+        guard = self.retry_guard('e' * 32)
+        secret_name = 'owner_private_unexpected_field'
+        arguments = {'operation': 'issue', secret_name: 'do-not-report'}
+        with self.assertRaisesRegex(ValueError, '^discover_unsupported_argument$'):
+            self.run_guarded_discovery(guard, arguments, lambda: self.fail('bad args dispatched'))
+        diagnostics = json.dumps(guard.summary(), sort_keys=True)
+        self.assertNotIn(secret_name, diagnostics)
+        self.assertNotIn('do-not-report', diagnostics)
 
     def test_valid_post_dispatch_rejection_is_not_an_invalid_call(self):
         guard = self.retry_guard('7' * 32)
@@ -837,7 +887,7 @@ class ConsumerRouting(unittest.TestCase):
                          '../two/module.py', '.git/config', 'a\\module.py', 'C:/module.py', 'module.py:stream'):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     call('discover', operation='source', path=name, **route)
-            with self.assertRaisesRegex(ValueError, 'discover_unsupported_argument_path'):
+            with self.assertRaisesRegex(ValueError, '^discover_unsupported_argument$'):
                 call('discover', operation='tree', path='module.py', **route)
 
     def test_discovery_pages_explicitly_and_requires_same_content(self):

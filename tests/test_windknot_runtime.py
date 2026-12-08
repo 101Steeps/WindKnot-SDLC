@@ -70,7 +70,8 @@ class RuntimeTests(unittest.TestCase):
         identity = request['identity']
         actual_bytes = Path(request['backend_path']).read_bytes()
         self.assertEqual(digest(actual_bytes), identity['backend_sha256'])
-        observation = wk.expected_startup(identity, Path(request['source']))
+        observation = wk.expected_startup(identity, Path(request['source']),
+                                          request.get('profile_mode', 'production'))
         if self.bad_startup:
             observation['tools'] = []
         self.observations.append((request['mode'], request['channel'], identity['commit'],
@@ -81,7 +82,7 @@ class RuntimeTests(unittest.TestCase):
         temp.mkdir(exist_ok=True)
         receipts.mkdir(exist_ok=True)
         challenge = 'a' * 32
-        atomic_json(receipts / 'invalid-call-ledger.json', {
+        atomic_json(receipts / 'invalid-call-ledger.state', {
             'schema': 1, 'challenge_sha256': digest(bytes.fromhex(challenge)),
             'failed_total': 0, 'uncertain': False, 'uncertain_reason': None,
             'terminal_reason': None, 'entries': [], 'pending': [], 'completed': [],
@@ -124,6 +125,7 @@ class RuntimeTests(unittest.TestCase):
             self.runtime.status()
             self.assertIn(self.second + ' qualified | owner promotion pending', output.getvalue())
             self.assertEqual(self.selected(), self.first)
+
             self.runtime.launch('development', self.second)
             self.runtime.launch('candidate', self.second)
             self.assertEqual(self.selected(), self.first)
@@ -156,6 +158,29 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(launch_paths[2], launch_paths[4])
         backend = self.home / 'releases' / 'stable' / self.first / 'source' / BACKEND
         self.assertEqual(backend.read_bytes(), b'# synthetic one\r\n')
+
+    def test_candidate_read_only_doctor_records_bounded_private_permission_evidence(self):
+        with self.synthetic_integrations() as output:
+            self.runtime.doctor('candidate', self.second, 'candidate_read_only')
+        self.assertIn('read-only candidate profile verified ' + wk.READ_ONLY_PROFILE_SHA256[:12],
+                      output.getvalue())
+        paths = [path for path in (self.home / 'events').glob('*.json')
+                 if read_json(path).get('event') == 'candidate_read_only_profile_verified']
+        self.assertEqual(len(paths), 1)
+        record = read_json(paths[0])
+        self.assertEqual(record['runtime_sha256'],
+                         self.runtime.store.load('candidate', self.second)[0]['source_sha256'])
+        self.assertEqual(record['permissions_sha256'], wk.READ_ONLY_PROFILE_SHA256)
+        self.assertEqual(record['allowed_tools'], list(wk.READ_ONLY_TOOLS))
+        self.assertEqual(record['denied_tools'], list(wk.READ_ONLY_DENIED_TOOLS))
+        self.assertLessEqual(paths[0].stat().st_size, 1024)
+        self.assertEqual(set(record), {'time', 'event', 'commit', 'runtime_sha256', 'permissions_sha256',
+                                      'allowed_tools', 'denied_tools'})
+
+    def test_read_only_profile_is_candidate_only(self):
+        with self.assertRaisesRegex(Blocked, '^opencode_candidate_read_only_profile_unavailable$'):
+            self.runtime.probe('development', {'commit': self.second}, self.root,
+                               self.policy, 'candidate_read_only')
 
     def test_stale_session_marker_is_reported_preserved_and_blocks_relaunch(self):
         marker = self.runtime.running_path('candidate')
@@ -441,7 +466,7 @@ class RuntimeTests(unittest.TestCase):
 
                 def interrupted_or_terminal():
                     server = self.launch_servers[-1]
-                    path = Path(server.env['LITE_STARTUP_RECEIPTS']) / 'invalid-call-ledger.json'
+                    path = Path(server.env['LITE_STARTUP_RECEIPTS']) / 'invalid-call-ledger.state'
                     ledger = read_json(path)
                     ledger.update(changes)
                     atomic_json(path, ledger)
@@ -491,7 +516,7 @@ class RuntimeTests(unittest.TestCase):
     def test_completed_mutation_is_audited_without_marking_session_uncertain(self):
         def completed_mutation():
             server = self.launch_servers[-1]
-            receipt = Path(server.env['LITE_STARTUP_RECEIPTS']) / 'invalid-call-ledger.json'
+            receipt = Path(server.env['LITE_STARTUP_RECEIPTS']) / 'invalid-call-ledger.state'
             ledger = read_json(receipt)
             ledger['completed'] = ['c' * 64]
             atomic_json(receipt, ledger)

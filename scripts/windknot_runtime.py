@@ -21,6 +21,9 @@ from windknot_store import (BACKEND, COMMIT, CONFIG, SCHEMA, SHA256, Blocked, St
 OPENCODE = '2.4.2'
 AGENT = 'lite'
 MODEL = 'ollama/qwen3.5:4b'
+READ_ONLY_PROFILE_SHA256 = '091b7dcf829f56b2e5cd538989760fdd8c9a185a403cad5f8371f3e09933cb46'
+READ_ONLY_TOOLS = ('lite_discover', 'lite_requirements', 'lite_status', 'lite_telemetry')
+READ_ONLY_DENIED_TOOLS = ('lite_prepare_escalation', 'lite_progress', 'lite_propose')
 CHANNELS = ('stable', 'candidate', 'development')
 REQUIRED_GATES = {'security', 'provenance', 'independent_review'}
 CHECK_ID = re.compile(r'[a-z][a-z0-9_-]{0,63}')
@@ -118,7 +121,7 @@ def check_ollama():
         raise Blocked('local_ollama_unavailable') from error
 
 
-def expected_startup(identity, source):
+def expected_startup(identity, source, profile_mode='production'):
     config = strict_json((source / CONFIG).read_text(encoding='utf-8'))
     tools = sorted(rule['resource'].removesuffix(':*') for rule in config['policies']
                    if rule['action'] == 'tool.use' and rule['effect'] == 'allow')
@@ -127,9 +130,17 @@ def expected_startup(identity, source):
             or not tools or any(not tool.startswith('lite_') for tool in tools)
             or len(tools) != len(set(tools))):
         raise Blocked('runtime_profile_invalid')
-    return {'identity': identity, 'backend_path': str(source / BACKEND), 'agent': AGENT,
-            'model': MODEL, 'opencode_version': OPENCODE, 'tools': tools,
-            'provider': 'ollama', 'local_only': True, 'mcp_connected': True}
+    expected = {'identity': identity, 'backend_path': str(source / BACKEND), 'agent': AGENT,
+                'model': MODEL, 'opencode_version': OPENCODE, 'tools': tools,
+                'provider': 'ollama', 'local_only': True, 'mcp_connected': True}
+    if profile_mode == 'candidate_read_only':
+        expected['profile'] = {'mode': profile_mode,
+                               'permissions_sha256': READ_ONLY_PROFILE_SHA256,
+                               'allowed_tools': list(READ_ONLY_TOOLS),
+                               'denied_tools': list(READ_ONLY_DENIED_TOOLS)}
+    elif profile_mode != 'production':
+        raise Blocked('opencode_candidate_read_only_profile_unavailable')
+    return expected
 
 
 def evidence(receipt, identity, policy, policy_sha):
@@ -224,7 +235,7 @@ class Runtime:
             if (temp != temporary or temp.name != 'tmp' or directory.parent != temp.parent
                     or not directory.name.startswith('mcp-')):
                 raise Blocked('retry_summary_session_path_invalid')
-            path = directory / 'invalid-call-ledger.json'
+            path = directory / 'invalid-call-ledger.state'
             plain(path, stat.S_ISREG)
             if path.stat().st_size > 8192:
                 raise Blocked('retry_summary_size_invalid')
@@ -448,19 +459,23 @@ class Runtime:
         return (*self.store.prepare(self.root, channel, commit), policy)
 
     @contextmanager
-    def open_session(self, channel, identity, source, policy, workspace, mode):
+    def open_session(self, channel, identity, source, policy, workspace, mode,
+                     profile_mode='production'):
+        if profile_mode == 'candidate_read_only' and channel != 'candidate':
+            raise Blocked('opencode_candidate_read_only_profile_unavailable')
         operation = load_integration(self.home, policy, 'startup')
         workspace.mkdir(parents=True, exist_ok=True)
         plain(workspace, stat.S_ISDIR)
         env = environment(workspace)
         cli = compatible_cli(policy, workspace, env)
         check_ollama()
-        expected = expected_startup(identity, source)
+        expected = expected_startup(identity, source, profile_mode)
         request = {'schema': SCHEMA, 'mode': mode, 'channel': channel, 'identity': identity,
                    'backend_path': expected['backend_path'], 'source': str(source),
                    'template': str(source / CONFIG), 'workspace': str(workspace),
                    'python': sys.executable, 'opencode': str(cli),
-                   'opencode_sha256': policy['opencode_sha256'], 'environment': env}
+                   'opencode_sha256': policy['opencode_sha256'], 'environment': env,
+                   'profile_mode': profile_mode}
         # The adapter owns a single verified connection for the entire context. The
         # CLI must never start a second, unverified OpenCode process after this check.
         try:
@@ -478,6 +493,13 @@ class Runtime:
             if observation != expected or (mode == 'launch' and not callable(interactive)):
                 raise Blocked('opencode_effective_session_mismatch')
             self.store.load(channel, identity['commit'], identity)
+            if profile_mode == 'candidate_read_only':
+                self.event_required('candidate_read_only_profile_verified',
+                                    commit=identity['commit'],
+                                    runtime_sha256=identity['source_sha256'],
+                                    permissions_sha256=READ_ONLY_PROFILE_SHA256,
+                                    allowed_tools=list(READ_ONLY_TOOLS),
+                                    denied_tools=list(READ_ONLY_DENIED_TOOLS))
             yield interactive
         finally:
             try:
@@ -486,19 +508,22 @@ class Runtime:
             except Exception:
                 raise Blocked('managed_session_cleanup_failed') from None
 
-    def probe(self, channel, identity, source, policy):
+    def probe(self, channel, identity, source, policy, profile_mode='production'):
         directory = self.home / 'probes'
         directory.mkdir(exist_ok=True)
         plain(directory, stat.S_ISDIR)
         with TemporaryDirectory(dir=directory) as probe:
-            with self.open_session(channel, identity, source, policy, Path(probe), 'doctor'):
+            with self.open_session(channel, identity, source, policy, Path(probe), 'doctor',
+                                   profile_mode):
                 pass
 
-    def doctor(self, channel, commit):
+    def doctor(self, channel, commit, profile_mode='production'):
         with self.state_lock():
             identity, source, policy = self.select(channel, commit)
-            self.probe(channel, identity, source, policy)
-        print(f'{channel} {identity["commit"]} | OpenCode {OPENCODE} | {MODEL} | MCP verified')
+            self.probe(channel, identity, source, policy, profile_mode)
+        suffix = ' | read-only candidate profile verified ' + READ_ONLY_PROFILE_SHA256[:12] \
+            if profile_mode == 'candidate_read_only' else ''
+        print(f'{channel} {identity["commit"]} | OpenCode {OPENCODE} | {MODEL} | MCP verified{suffix}')
 
     def qualify(self, commit, promote):
         if not COMMIT.fullmatch(commit):
@@ -565,7 +590,9 @@ class Runtime:
         self.event('rolled_back', commit=identity['commit'])
         print(f'{identity["commit"]} selected for next stable launch')
 
-    def launch(self, channel, commit):
+    def launch(self, channel, commit, profile_mode='production'):
+        if profile_mode == 'candidate_read_only' and channel != 'candidate':
+            raise Blocked('opencode_candidate_read_only_profile_unavailable')
         with ExitStack() as session:
             marker = self.running_path(channel)
             with self.state_lock():
@@ -576,7 +603,8 @@ class Runtime:
             commit = identity['commit']
             try:
                 workspace = self.home / 'workspaces' / channel / commit
-                with self.open_session(channel, identity, source, policy, workspace, 'launch') as run:
+                with self.open_session(channel, identity, source, policy, workspace, 'launch',
+                                       profile_mode) as run:
                     atomic_json(marker, {'commit': commit})
                     self.event('started', commit=commit)
                     print(f'{channel} {commit} | OpenCode {OPENCODE} | {MODEL} | MCP verified',
@@ -665,9 +693,13 @@ def main():
     for command in ('rollback', 'logs'):
         commands.add_parser(command)
     for command in ('update', 'test', 'dev', 'candidate'):
-        commands.add_parser(command).add_argument('commit')
+        operation = commands.add_parser(command)
+        operation.add_argument('commit')
+        if command == 'candidate':
+            operation.add_argument('--read-only', action='store_true')
     doctor = commands.add_parser('doctor')
     doctor.add_argument('--headless', action='store_true')
+    doctor.add_argument('--read-only-candidate', action='store_true')
     choice = doctor.add_mutually_exclusive_group()
     choice.add_argument('--candidate', metavar='COMMIT')
     choice.add_argument('--dev', metavar='COMMIT')
@@ -821,17 +853,24 @@ def main():
             runtime.qualify(args.commit, promote=command == 'update')
         elif command == 'doctor':
             channel = 'candidate' if args.candidate else 'development' if args.dev else 'stable'
+            if args.read_only_candidate and channel != 'candidate':
+                raise Blocked('opencode_candidate_read_only_profile_unavailable')
             if args.headless:
+                if args.read_only_candidate:
+                    raise Blocked('opencode_candidate_read_only_profile_unavailable')
                 identity, source, _ = runtime.select(channel, args.candidate or args.dev, headless=True)
                 result = subprocess.run([sys.executable, '-I', '-B',
                                          str(source / 'scripts/windknot_verification.py'),
                                          'diagnose', '--home', str(home), '--runtime',
                                          identity['source_sha256']], cwd=source, timeout=60)
                 return result.returncode
-            runtime.doctor(channel, args.candidate or args.dev)
+            runtime.doctor(channel, args.candidate or args.dev,
+                           'candidate_read_only' if args.read_only_candidate else 'production')
         else:
             channel = {'dev': 'development', 'candidate': 'candidate'}.get(command, 'stable')
-            runtime.launch(channel, getattr(args, 'commit', None))
+            profile_mode = ('candidate_read_only' if command == 'candidate' and args.read_only
+                            else 'production')
+            runtime.launch(channel, getattr(args, 'commit', None), profile_mode)
     except Blocked as error:
         print(f'WindKnot blocked: {error}', file=sys.stderr)
         return 1
