@@ -362,6 +362,10 @@ def discovery_input_schema(properties):
 
 def discovery_error(action, fields=()):
     """Return safe, actionable error identifiers without echoing argument values."""
+    # Unknown property names are model-controlled and must never appear in an
+    # operational diagnostic identifier.
+    if action == 'unsupported_argument':
+        fields = ()
     fields = sorted(fields)
     if fields and all(re.fullmatch(r'[a-z][a-z0-9_]*', field) for field in fields):
         action += '_' + '_'.join(fields)
@@ -502,7 +506,10 @@ class InvalidCallLedger:
         if (temp != temporary or temp.name != 'tmp' or self.directory.parent != temp.parent
                 or not self.directory.name.startswith('mcp-')):
             raise Blocked('retry_ledger_session_path_invalid')
-        self.path = self.directory / 'invalid-call-ledger.json'
+        # Startup catalogue receipts are enumerated by ``*.json``. Keep retry
+        # state outside that namespace so a valid ledger cannot look like a
+        # malformed backend catalogue record.
+        self.path = self.directory / 'invalid-call-ledger.state'
         self.lock_path = self.directory / 'invalid-call-ledger.lock'
         self.thread_lock = Lock()
         self.local_blocked_reason = None
@@ -803,13 +810,35 @@ class InvalidCallLedger:
         except (KeyError, OSError, ValueError, SyntaxError, TypeError,
                 RecursionError, Blocked, subprocess.SubprocessError) as error:
             reason = self.safe_reason(error)
-            self.local_blocked_reason = 'tool_outcome_unknown'
-            try:
-                self._finish_failure(dispatch_signature, reason)
-            except Blocked:
-                # The durable reservation remains; any replacement MCP process fails closed.
-                pass
+            if tool == 'discover':
+                # Read-only discovery failures are safe to retry after the
+                # operation returns an ordinary, classified error.
+                try:
+                    self._finish_read(dispatch_signature)
+                except Blocked:
+                    self.local_blocked_reason = 'tool_outcome_unknown'
+            else:
+                self.local_blocked_reason = 'tool_outcome_unknown'
+                try:
+                    self._finish_failure(dispatch_signature, reason)
+                except Blocked:
+                    # The durable reservation remains; any replacement MCP process fails closed.
+                    pass
             raise ValueError(reason) from None
+        except Exception as error:
+            if tool == 'discover':
+                # RuntimeError and other ordinary discovery exceptions are
+                # also safe to retry once dispatch has conclusively returned.
+                reason = self.safe_reason(error)
+                try:
+                    self._finish_read(dispatch_signature)
+                except Blocked:
+                    self.local_blocked_reason = 'tool_outcome_unknown'
+                raise ValueError(reason) from None
+            # Non-discovery operations may have effects even when the error
+            # type is unfamiliar; retain the reservation and fail closed.
+            self.local_blocked_reason = 'tool_outcome_unknown'
+            raise
         except BaseException:
             self.local_blocked_reason = 'tool_outcome_unknown'
             raise
