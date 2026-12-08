@@ -16,7 +16,7 @@ from windknot_store import Blocked, atomic_json, lock, read_json
 RESPONSE_BYTES = 1536
 EVIDENCE = lite.ROOT / '.local/v5-discovery'
 OPERATIONS = {
-    'issue': ({'issue_url'}, {'cursor'}),
+    'issue': (set(), {'issue_url', 'repository_id', 'issue_number', 'cursor'}),
     'complete': ({'issue_url'}, {'scope'}),
     'state': ({'issue_url'}, {'scope'}),
     'replay': ({'issue_url', 'cursor'}, set()),
@@ -70,6 +70,30 @@ def issue_route(url):
     return f'https://github.com/{identity}/issues/{number}', repository, number, policy
 
 
+def registered_issue_route(repository_id, issue_number):
+    require(isinstance(repository_id, str) and IDENTIFIER.fullmatch(repository_id),
+            'invalid_repository_id')
+    require(type(issue_number) is int and issue_number > 0, 'invalid_issue_number')
+    local.repository_policy(repository_id)
+    local.repository_root(repository_id)
+    registry = read_json(safe(github.REGISTRY)) if safe(github.REGISTRY).is_file() else {}
+    require(isinstance(registry, dict), 'invalid_github_registry')
+    repositories = registry.get('repositories', {})
+    if registry:
+        require(registry.keys() == {'version', 'repositories'} and type(registry['version']) is int
+                and registry['version'] == 1
+                and isinstance(repositories, dict), 'invalid_github_registry')
+    identities = [identity for identity, entry in repositories.items()
+                  if isinstance(entry, dict) and entry.get('repository') == repository_id]
+    require(len(identities) == 1, 'github_repository_registration_ambiguous'
+            if identities else 'github_repository_not_registered')
+    identity = identities[0]
+    canonical, number = github.issue_identity(github.canonical_issue_url(identity, issue_number))
+    require(canonical == identity and number == issue_number, 'invalid_github_repository_identity')
+    github.registration(canonical)
+    return issue_route(github.canonical_issue_url(canonical, number))
+
+
 def evidence_directory(url):
     return safe(EVIDENCE / lite.sha(url.encode('ascii')))
 
@@ -83,7 +107,7 @@ def issue_content(url):
     data = text.encode('utf-8')
     require(len(data) <= 32768, 'issue_text_too_large')
     lite.scan('issue.txt', data)
-    header = {'repository': repository, 'number': number, 'state': issue['state'],
+    header = {'issue_url': canonical, 'repository': repository, 'number': number, 'state': issue['state'],
               'content_trust': 'untrusted', 'title_length': len(title),
               'body_status': 'missing' if body is None else 'present' if body else 'empty'}
     return header, text, owner
@@ -91,6 +115,18 @@ def issue_content(url):
 
 def issue_details(url, cursor):
     header, text, owner = issue_content(url)
+    if cursor is not None:
+        pin = cursor.partition(':')[0]
+        current_revision = revision_for(header, text, owner)
+        if pin != current_revision:
+            # Before issue_url was added to the page header, existing cursors
+            # were pinned to the same header without that field. Accept that
+            # identity only when the freshly read issue and current owner policy
+            # reproduce its exact legacy revision.
+            legacy_header = {key: value for key, value in header.items() if key != 'issue_url'}
+            legacy_revision = revision_for(legacy_header, text, owner)
+            require(pin == legacy_revision, 'discovery_page_changed')
+            header = legacy_header
     return retain_page(header, text, owner, cursor)
 
 
@@ -171,8 +207,12 @@ def check_retained(record, repository, number):
     require(0 < len(pages) <= 192, 'discovery_evidence_changed')
     revision = record['revision']
     fields = ('repository', 'number', 'state', 'content_trust', 'title_length', 'body_status')
+    if 'issue_url' in pages[0]['page']:
+        fields = ('issue_url', *fields)
     header = {key: pages[0]['page'][key] for key in fields}
     require(header['repository'] == repository and header['number'] == number,
+            'discovery_evidence_changed')
+    require('issue_url' not in header or header['issue_url'] == record['url'],
             'discovery_evidence_changed')
     offset = 0
     cursor = None
@@ -234,7 +274,8 @@ def read_source(root, name, mode, symbol, cursor, line, route):
 def discover(operation, **arguments):
     # Audit correlation uses authority identifiers and offsets, never free text or content.
     identity = {key: value for key, value in arguments.items()
-                if key in {'repository', 'scope', 'issue_url', 'path', 'cursor', 'line'}}
+                if key in {'repository', 'repository_id', 'issue_number', 'scope', 'issue_url',
+                           'path', 'cursor', 'line'}}
     event = {'event': 'lite_discovery', 'operation': operation,
              'request_sha256': lite.sha(serialized(dict(sorted(identity.items()))).encode('ascii'))}
     try:
@@ -257,7 +298,16 @@ def read(operation, args):
     require(required <= args.keys() <= required | optional, 'invalid_discovery_arguments')
     cursor = args.get('cursor')
     if operation == 'issue':
-        return issue_details(args['issue_url'], cursor)
+        has_url = 'issue_url' in args
+        has_repository = 'repository_id' in args
+        has_number = 'issue_number' in args
+        require((has_url and not has_repository and not has_number)
+                or (not has_url and has_repository and has_number), 'invalid_issue_selector')
+        if has_url:
+            url = args['issue_url']
+        else:
+            url, _, _, _ = registered_issue_route(args['repository_id'], args['issue_number'])
+        return issue_details(url, cursor)
     if operation == 'complete':
         return complete_issue(args['issue_url'], args.get('scope'))
     if operation in ('state', 'replay'):
