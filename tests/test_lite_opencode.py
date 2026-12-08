@@ -1,8 +1,11 @@
 import json
+import os
 from contextlib import redirect_stderr
 from io import BytesIO, StringIO
 from pathlib import Path
+import subprocess
 import sys
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -68,6 +71,39 @@ class ConsumerRouting(unittest.TestCase):
     def local_preview(self):
         return call('propose', repository='one', scope='value-scope',
                     requirement='Change value to 11')
+
+    def register_git_patch_task(self, scope='git-scope'):
+        root = self.directory / 'git-patch-repository'
+        (root / 'scripts').mkdir(parents=True, exist_ok=True)
+        (root / 'tests').mkdir(exist_ok=True)
+        for name in ('lite_mission.py', 'pragmatic_admission.py'):
+            source = lite.ROOT / 'scripts' / name
+            data = source.read_bytes()
+            if name == 'lite_mission.py':
+                # Reproduce the real pre-7033559 baseline that allowed core.autocrlf
+                # to alter Git patch output. This is the historical regression the
+                # qualified Git selector is intended to prove red.
+                override = b"'-c', 'core.autocrlf=input', "
+                self.assertEqual(data.count(override), 1)
+                data = data.replace(override, b'', 1)
+            (root / 'scripts' / name).write_bytes(data)
+        roots = consumer.read_json(consumer.ROOTS)
+        roots['one'] = str(root)
+        consumer.ROOTS.write_bytes(consumer.encode(roots))
+        policy = {'version': 1, 'repositories': {'one': {
+            'approval': 'test-owner', 'scopes': {scope: {
+                'source': 'scripts/lite_mission.py', 'symbol': 'git_check',
+                'test': 'tests/test_git_check.py', 'context': [],
+                'selector': mcp.local.GIT_SELECTOR,
+                'requirement': 'Preserve exact-byte Git patch checking.',
+                'test_requirement': 'Check the approved Git patch behavior.',
+                'attempts_per_task': 1,
+            }},
+        }}}
+        mcp.local.POLICIES.write_bytes(consumer.encode(policy))
+        task = mcp.local.admit_scope('one', scope)
+        self.assertIsInstance(task, consumer.ConsumerTask)
+        return task
 
     def test_local_policy_creates_repeatable_admission_without_dispatch(self):
         self.register_policy()
@@ -166,6 +202,278 @@ class ConsumerRouting(unittest.TestCase):
         for invalid in [test.replace(b', 11', b', 10'), test + b'print("extra")\n']:
             with self.assertRaisesRegex(ValueError, 'regression_not_admitted'):
                 consumer.vet_regression(invalid, selector)
+
+    def test_approved_baseline_red_precedes_model_dispatch(self):
+        task = consumer.ConsumerTask('one--fix')
+        events = []
+        stdout = b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n'
+        stderr = (b'FAIL: test_approved_behavior '
+                  b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+                  b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+                  b'AssertionError: 10 != 11\n')
+        def verify(snapshot, mode, image, *args, **kwargs):
+            events.append(('verify', mode, kwargs))
+            selector = json.loads((snapshot / '_selector.json').read_bytes())
+            self.assertEqual(selector, task.selector)
+            self.assertEqual((snapshot / 'module.py').read_bytes(), b'def value():\n    return 10\n')
+            self.assertEqual((snapshot / task.spec['test']).read_bytes(),
+                             consumer.literal_regression(task.selector))
+            self.assertEqual((snapshot / '_check_consumer.py').read_bytes(),
+                             (consumer.lite.ROOT / 'scripts/lite_literal_acceptance.py').read_bytes())
+            self.assertEqual((snapshot / '_lite_legacy_checks.py').read_bytes(),
+                             (consumer.lite.ROOT / 'fixtures/lite-qualification/check_consumer.py').read_bytes())
+            return 1, stdout, stderr
+        with patch.object(consumer, 'offline', side_effect=verify), patch.object(lite, 'run') as run:
+            task.start('implementation', None)
+        self.assertEqual([event[0] for event in events], ['verify'])
+        self.assertTrue(events[0][2]['isolated'])
+        run.assert_called_once()
+        proof = json.loads((task.directory / 'baseline-red.acceptance.json').read_bytes())
+        self.assertEqual(proof['regression_sha256'], lite.sha(consumer.literal_regression(task.selector)))
+        self.assertEqual(proof['scope_sha256'], lite.sha(consumer.encode(task.spec)))
+        self.assertEqual(proof['exit_code'], 1)
+        self.assertEqual(proof['driver_sha256'], lite.sha(
+            (lite.ROOT / 'scripts/lite_literal_acceptance.py').read_bytes()))
+
+    def test_unproven_baseline_red_blocks_dispatch(self):
+        task = consumer.ConsumerTask('one--fix')
+        bad_outputs = [
+            (2, b'python=3.11.8 child_egress=denied\n', b'import failed\n'),
+            (1, b'python=3.11.8 child_egress=denied\n', b'wrong assertion\n'),
+            (1, b'regression=expected_assertion_failure\n', b'network was available\n'),
+            (1, b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n',
+             b'AssertionError: fixture setup failed\n'),
+            (1, b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n',
+             b'FAIL: test_other (lite_regression.Other.test_other)\n'
+             b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+             b'AssertionError: 10 != 11\n'),
+            (1, b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n',
+             b'FAIL: test_approved_behavior '
+             b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+             b'  File "/work/module.py", line 1, in value\n'
+             b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+             b'AssertionError: 10 != 11\n'),
+        ]
+        for output in bad_outputs:
+            task = consumer.ConsumerTask('one--fix')
+            with self.subTest(exit_code=output[0], stdout=output[1]), \
+                    patch.object(consumer, 'offline', return_value=output), patch.object(lite, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'baseline_red_preflight'):
+                    task.start('implementation', None)
+                run.assert_not_called()
+
+    def test_changed_baseline_red_evidence_blocks_later_dispatch(self):
+        task = consumer.ConsumerTask('one--fix')
+        stdout = b'python=3.11.8 child_egress=denied\nregression=expected_assertion_failure\n'
+        stderr = (b'FAIL: test_approved_behavior '
+                  b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+                  b'  File "/work/tests/test_value.py", line 6, in test_approved_behavior\n'
+                  b'AssertionError: 10 != 11\n')
+        with patch.object(consumer, 'offline', return_value=(1, stdout, stderr)):
+            task.baseline_red_preflight()
+        path = task.directory / 'baseline-red.acceptance.json'
+        proof = json.loads(path.read_bytes())
+        proof['regression_sha256'] = '0' * 64
+        path.write_bytes(consumer.encode(proof))
+        with patch.object(consumer, 'offline') as offline, patch.object(lite, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'baseline_red_preflight_changed'):
+                task.start('implementation', None)
+        offline.assert_not_called()
+        run.assert_not_called()
+
+    def test_git_patch_baseline_red_precedes_model_dispatch(self):
+        task = self.register_git_patch_task()
+        events = []
+        stdout = (b'python=3.11.8 child_egress=denied\n'
+                  b'regression=expected_assertion_failure\n')
+
+        def verify(snapshot, mode, image, *args, **kwargs):
+            events.append('verify')
+            self.assertEqual((mode, image, args, kwargs),
+                             ('red', consumer.GIT_IMAGE, (task.spec['test'],),
+                              {'isolated': True, 'retry_preflight': True}))
+            self.assertEqual((snapshot / '_check_consumer.py').read_bytes(),
+                             (lite.ROOT / 'scripts/lite_git_acceptance.py').read_bytes())
+            self.assertEqual((snapshot / mcp.local.GIT_DEPENDENCY).read_bytes(), task.git_dependency)
+            self.assertEqual((snapshot / 'scripts/lite_mission.py').read_bytes(),
+                             (task.root / 'scripts/lite_mission.py').read_bytes())
+            regression = consumer.literal_regression(task.selector)
+            self.assertEqual((snapshot / task.spec['test']).read_bytes(), regression)
+            line = next(str(index).encode('ascii') for index, text in enumerate(regression.splitlines(), 1)
+                        if text.startswith(b'        self.assertEqual('))
+            stderr = (b'FAIL: test_approved_behavior '
+                      b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+                      b'  File "/work/' + task.spec['test'].encode('ascii') + b'", line ' + line
+                      + b', in test_approved_behavior\n'
+                      b'AssertionError: git_patch_expected_byte_mismatch\n')
+            return 1, stdout, stderr
+
+        def dispatch(*args):
+            events.append('dispatch')
+            proof = json.loads((task.directory / 'baseline-red.acceptance.json').read_bytes())
+            self.assertEqual(proof['exit_code'], 1)
+            self.assertEqual(proof['driver_sha256'], lite.sha(task.driver))
+            self.assertEqual(proof['git_dependency_sha256'], lite.sha(task.git_dependency))
+
+        with patch.object(consumer, 'offline', side_effect=verify) as offline, \
+                patch.object(lite, 'run', side_effect=dispatch) as run:
+            task.start('implementation', None)
+        self.assertEqual(events, ['verify', 'dispatch'])
+        offline.assert_called_once()
+        run.assert_called_once()
+
+    def test_git_patch_unproven_baseline_red_blocks_dispatch(self):
+        task = self.register_git_patch_task()
+        good_stdout = (b'python=3.11.8 child_egress=denied\n'
+                       b'regression=expected_assertion_failure\n')
+        wrong_test = (b'FAIL: test_other (lite_regression.Other.test_other)\n'
+                      b'  File "/work/tests/test_git_check.py", line 6, in test_other\n'
+                      b'AssertionError: mismatch\n')
+        for output in ((2, good_stdout, wrong_test), (1, good_stdout, wrong_test)):
+            with self.subTest(exit_code=output[0]), \
+                    patch.object(consumer, 'offline', return_value=output), \
+                    patch.object(lite, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'baseline_red_preflight'):
+                    task.start('implementation', None)
+                run.assert_not_called()
+
+    @unittest.skipIf(os.environ.get('WINDKNOT_CI_PY314_FIXTURE') == '1',
+                    'synthetic CI fixture mode does not provision the owner-local Git evaluator image')
+    @unittest.skipUnless(os.environ.get('WINDKNOT_DOCKER_SLICE') == '1',
+                         'enable explicitly with WINDKNOT_DOCKER_SLICE=1')
+    def test_git_patch_baseline_red_preflight_real_docker(self):
+        task = self.register_git_patch_task()
+        with patch.object(lite, 'run') as run:
+            task.start('implementation', None)
+        run.assert_called_once()
+        proof = json.loads((task.directory / 'baseline-red.acceptance.json').read_bytes())
+        self.assertEqual(proof['exit_code'], 1)
+        self.assertEqual(proof['git_dependency_sha256'], lite.sha(task.git_dependency))
+
+    def test_git_patch_preflight_retries_only_classified_infrastructure(self):
+        task = self.register_git_patch_task()
+        stdout = (b'python=3.11.8 child_egress=denied\n'
+                  b'regression=expected_assertion_failure\n')
+        regression = consumer.literal_regression(task.selector)
+        line = next(str(index).encode('ascii') for index, text in enumerate(regression.splitlines(), 1)
+                    if text.startswith(b'        self.assertEqual('))
+        stderr = (b'FAIL: test_approved_behavior '
+                  b'(lite_regression.ApprovedRegression.test_approved_behavior)\n'
+                  b'  File "/work/' + task.spec['test'].encode('ascii') + b'", line ' + line
+                  + b', in test_approved_behavior\n'
+                  b'AssertionError: git_patch_expected_byte_mismatch\n')
+        transient = consumer.OfflinePreflightInfrastructure(
+            'docker_timeout', b'image inspection timed out', b'')
+        with patch.object(consumer, 'offline', side_effect=[transient, (1, stdout, stderr)]) as offline, \
+                patch.object(lite, 'run') as run:
+            task.start('implementation', None)
+        self.assertEqual(offline.call_count, 2)
+        run.assert_called_once()
+        first = json.loads((task.directory / 'baseline-red.attempt-001.result.json').read_bytes())
+        second = json.loads((task.directory / 'baseline-red.attempt-002.result.json').read_bytes())
+        self.assertEqual(first['state'], 'retryable_infrastructure')
+        self.assertEqual(first['error_kind'], 'docker_timeout')
+        self.assertEqual(first['error_stage'], 'image_inspect')
+        self.assertEqual(second['state'], 'completed')
+        self.assertEqual(second['proof']['exit_code'], 1)
+
+    def test_git_patch_preflight_exhaustion_preserves_attempts_and_blocks_replay(self):
+        task = self.register_git_patch_task()
+        transient = consumer.OfflinePreflightInfrastructure(
+            'docker_command_failed', b'image inspection failed', b'')
+        with patch.object(consumer, 'offline', side_effect=transient) as offline, \
+                patch.object(lite, 'run') as run:
+            with self.assertRaisesRegex(ValueError, '^baseline_red_preflight_exhausted$'):
+                task.start('implementation', None)
+            self.assertEqual(offline.call_count, consumer.MAX_BASELINE_RED_ATTEMPTS)
+            for number in range(1, consumer.MAX_BASELINE_RED_ATTEMPTS + 1):
+                result = json.loads((task.directory / f'baseline-red.attempt-{number:03d}.result.json').read_bytes())
+                self.assertEqual(result['state'], 'retryable_infrastructure')
+            with self.assertRaisesRegex(ValueError, '^baseline_red_preflight_exhausted$'):
+                task.start('implementation', None)
+        self.assertEqual(offline.call_count, consumer.MAX_BASELINE_RED_ATTEMPTS)
+        run.assert_not_called()
+
+    def test_git_patch_preflight_unknown_interruption_never_replays(self):
+        task = self.register_git_patch_task()
+        with patch.object(consumer, 'offline', side_effect=KeyboardInterrupt), \
+                patch.object(lite, 'run') as run:
+            with self.assertRaises(KeyboardInterrupt):
+                task.start('implementation', None)
+        started = task.directory / 'baseline-red.attempt-001.started.json'
+        self.assertTrue(started.is_file())
+        self.assertFalse((task.directory / 'baseline-red.attempt-001.result.json').exists())
+        with patch.object(consumer, 'offline') as offline, patch.object(lite, 'run') as run:
+            with self.assertRaisesRegex(ValueError, '^baseline_red_preflight_interrupted$'):
+                task.start('implementation', None)
+        offline.assert_not_called()
+        run.assert_not_called()
+
+    def test_git_patch_docker_create_failure_never_retries_without_container_receipt(self):
+        task = self.register_git_patch_task()
+        failure = subprocess.TimeoutExpired(['docker', 'create'], 60)
+        with patch.object(consumer, 'offline', side_effect=failure) as offline, \
+                patch.object(lite, 'run') as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                task.start('implementation', None)
+        marker = task.directory / 'baseline-red.attempt-001.started.json'
+        self.assertTrue(marker.is_file())
+        self.assertFalse((task.directory / 'baseline-red.attempt-001.result.json').exists())
+        with patch.object(consumer, 'offline') as offline, patch.object(lite, 'run') as run:
+            with self.assertRaisesRegex(ValueError, '^baseline_red_preflight_interrupted$'):
+                task.start('implementation', None)
+        offline.assert_not_called()
+        run.assert_not_called()
+
+    def test_only_pre_container_image_inspection_errors_are_retryable(self):
+        failure = subprocess.CalledProcessError(1, ['docker', 'image', 'inspect'],
+                                                output=b'no daemon', stderr=b'')
+        with patch.object(consumer.subprocess, 'run', side_effect=failure) as execute:
+            with self.assertRaises(consumer.OfflinePreflightInfrastructure) as raised:
+                consumer.offline(self.directory / 'snapshot', 'red', consumer.GIT_IMAGE,
+                                 isolated=True, retry_preflight=True)
+        self.assertEqual(raised.exception.kind, 'docker_command_failed')
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(execute.call_args.args[0][1:4], ['image', 'inspect', consumer.GIT_IMAGE])
+
+    def test_post_create_infrastructure_retries_only_after_confirmed_cleanup(self):
+        approved = {'Id': consumer.GIT_IMAGE, 'Os': 'linux', 'Architecture': 'amd64',
+                    'Config': {'Env': []}}
+        container = 'a' * 64
+        responses = [
+            SimpleNamespace(stdout=json.dumps([approved]).encode(), stderr=b'', returncode=0),
+            SimpleNamespace(stdout=(container + '\n').encode(), stderr=b'', returncode=0),
+            subprocess.CalledProcessError(1, ['docker', 'inspect', container],
+                                          output=b'inspect unavailable', stderr=b''),
+            SimpleNamespace(stdout=b'', stderr=b'', returncode=0),
+        ]
+        with patch.object(consumer.subprocess, 'run', side_effect=responses) as execute:
+            with self.assertRaises(consumer.OfflinePreflightInfrastructure) as raised:
+                consumer.offline(self.directory / 'snapshot', 'red', consumer.GIT_IMAGE,
+                                 isolated=True, retry_preflight=True)
+        self.assertEqual(raised.exception.kind, 'docker_command_failed')
+        self.assertEqual(raised.exception.stage, 'container_inspect')
+        self.assertEqual(execute.call_count, 4)
+        self.assertEqual(execute.call_args.args[0][1:3], ['rm', '-f'])
+
+    def test_git_patch_wrong_red_is_preserved_and_never_retried(self):
+        stdout = (b'python=3.11.8 child_egress=denied\n'
+                  b'regression=expected_assertion_failure\n')
+        wrong = b'FAIL: test_other (lite_regression.Other.test_other)\nAssertionError: mismatch\n'
+        for index, (output, error) in enumerate(
+                (((1, stdout, wrong), 'baseline_red_preflight_failed'),
+                 ((2, b'python=3.11.8 child_egress=denied\n', b''),
+                  'baseline_red_preflight_changed')), 1):
+            task = self.register_git_patch_task(f'git-scope-{index}')
+            with self.subTest(error=error), \
+                    patch.object(consumer, 'offline', return_value=output) as offline, \
+                    patch.object(lite, 'run') as run:
+                with self.assertRaisesRegex(ValueError, '^' + error + '$'):
+                    task.start('implementation', None)
+                with self.assertRaisesRegex(ValueError, '^' + error + '$'):
+                    task.start('implementation', None)
+            offline.assert_called_once()
+            run.assert_not_called()
 
     def test_verification_failure_feedback_is_case_specific_and_admitted(self):
         selector = consumer.ConsumerTask('one--fix').selector
