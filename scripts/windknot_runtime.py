@@ -65,6 +65,10 @@ def load_integration(home, policy, name):
     if digest(data) != expected:
         raise Blocked(DEPENDENCIES[name])
     namespace = {'__file__': str(path), '__name__': 'windknot_' + name + '_integration'}
+    if name == 'qualification':
+        # Qualification evidence must be validated by this installed runtime,
+        # never by Python modules from the candidate snapshot under test.
+        namespace['__trusted_scripts__'] = Path(__file__).resolve().parent / 'qualification-runtime'
     try:
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             exec(compile(data, str(path), 'exec'), namespace)

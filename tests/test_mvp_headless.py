@@ -518,14 +518,28 @@ class ManagedConsumerCliTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux headless installation')
     def test_private_install_is_inert_and_never_overwrites(self):
-        from install_headless import install
+        from install_headless import install, QUALIFICATION_MODULES
         from windknot_store import read_json
         import windknot_runtime as runtime
+        from hashlib import sha256
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations'))
+        try:
+            from qualification import TRUSTED_MODULE_SHA256
+        finally:
+            sys.path.pop(0)
         source = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             home = install(source, Path(tmp) / 'managed')
             self.assertEqual(home.stat().st_mode & 0o777, 0o700)
             self.assertEqual(read_json(home / 'consumer.json'), {})
+            qualification_bundle = home / 'bin' / 'qualification-runtime'
+            self.assertEqual({path.name for path in qualification_bundle.iterdir()},
+                             set(QUALIFICATION_MODULES))
+            for name in QUALIFICATION_MODULES:
+                self.assertEqual((qualification_bundle / name).read_bytes(),
+                                 (source / 'scripts' / name).read_bytes())
+                self.assertEqual(sha256((qualification_bundle / name).read_bytes()).hexdigest(),
+                                 TRUSTED_MODULE_SHA256[name])
             runtime.load_policy(home, headless=True)
             self.assertFalse((home / 'stable.json').exists())
             result = subprocess.run([sys.executable, '-B', '-E', '-s',

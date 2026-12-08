@@ -574,6 +574,7 @@ class RuntimeTests(unittest.TestCase):
                        'WK_TEST_REPO': str(self.root),
                        'WK_TEST_INSTALL': str(self.base / 'installer smoke'),
                        'WK_TEST_CWD': str(self.base)}
+        from install_headless import QUALIFICATION_MODULES
         script = """
             $ErrorActionPreference = 'Stop'
             & $env:WK_TEST_INSTALLER -Source $env:WK_TEST_REPO -InstallRoot $env:WK_TEST_INSTALL -NoUserPath
@@ -588,6 +589,11 @@ class RuntimeTests(unittest.TestCase):
                                  '-ExecutionPolicy', 'RemoteSigned', '-Command', script],
                                 env=environment, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0)
+        windows_bundle = Path(environment['WK_TEST_INSTALL']) / 'bin' / 'qualification-runtime'
+        self.assertEqual({path.name for path in windows_bundle.iterdir()},
+                         set(QUALIFICATION_MODULES))
+        for name in QUALIFICATION_MODULES:
+            self.assertEqual((windows_bundle / name).read_bytes(), (SCRIPTS / name).read_bytes())
         self.assertIn((self.second + ' committed | verification pending').encode('ascii'),
                       result.stdout)
         self.assertIn(b'no_promoted_runtime_use_test_and_update', result.stderr)

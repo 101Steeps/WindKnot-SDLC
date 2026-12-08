@@ -10,6 +10,14 @@ from tempfile import TemporaryDirectory
 
 from windknot_store import atomic_json, digest, git
 
+QUALIFICATION_MODULES = (
+    'windknot_verification.py', 'lite_hybrid.py', 'lite_literal_acceptance.py',
+    'lite_mission.py', 'lite_opencode_consumer.py', 'lite_opencode_github.py',
+    'lite_opencode_policy.py', 'lite_opencode_workflow.py', 'lite_profiles.py',
+    'lite_usage.py', 'lite_codex_usage.py', 'lite_usage_primitives.py',
+    'pragmatic_admission.py', 'windknot_store.py',
+)
+
 
 def install(source, destination):
     source = source.resolve(strict=True)
@@ -35,6 +43,10 @@ def install(source, destination):
         for name in ('windknot_runtime.py', 'windknot_store.py',
                      'lite_mission.py', 'pragmatic_admission.py'):
             shutil.copyfile(source / 'scripts' / name, root / 'bin' / name)
+        qualification_runtime = root / 'bin' / 'qualification-runtime'
+        qualification_runtime.mkdir(mode=0o700)
+        for name in QUALIFICATION_MODULES:
+            shutil.copyfile(source / 'scripts' / name, qualification_runtime / name)
         launcher = root / 'bin' / 'windknot'
         launcher.write_text('#!/bin/sh\n'
                             'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1\n'
