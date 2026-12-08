@@ -280,8 +280,8 @@ TOOLS = {
                   'repository': ID_ARG, 'repository_id': ID_ARG, 'issue_number': ISSUE_NUMBER_ARG,
                   'scope': ID_ARG, 'issue_url': ISSUE_URL_ARG,
                   'path': {'type': 'string', 'maxLength': 240},
-                  'line': {'type': 'string', 'pattern': '[1-9][0-9]{0,4}', 'maxLength': 5},
-                  'cursor': {'type': 'string', 'pattern': '[0-9a-f]{24}:[0-9]{1,6}', 'maxLength': 31},
+                  'line': {'type': 'string', 'pattern': '^[1-9][0-9]{0,4}$', 'maxLength': 5},
+                  'cursor': {'type': 'string', 'pattern': '^[0-9a-f]{24}:[0-9]{1,6}$', 'maxLength': 31},
                   'requirement': REQUIREMENT_ARG}, discovery.discover),
     'status': ('Read verified state for a proposal ID, demo (V5 synthetic), or qualification (V4.1 Q4).',
                {'mission': ID_ARG}, status),
@@ -307,6 +307,77 @@ TOOLS = {
 REQUIRED_ARGUMENTS = {'propose': [], 'discover': ['operation']}
 
 
+def discovery_input_schema(properties):
+    """Expose each read operation's argument contract to MCP clients."""
+    operations = []
+    for operation, (required, optional) in discovery.OPERATIONS.items():
+        names = sorted(required | optional)
+        operation_properties = {'operation': {'type': 'string', 'const': operation}}
+        operation_properties.update({name: properties[name] for name in names})
+        required_names = ['operation', *sorted(required)]
+        description = 'Required: ' + (', '.join(sorted(required)) or 'none')
+        description += '. Optional: ' + (', '.join(sorted(optional)) or 'none') + '.'
+        variant = {'type': 'object', 'properties': operation_properties,
+                   'required': required_names, 'additionalProperties': False,
+                   'description': description}
+        if operation == 'issue':
+            variant['description'] = (
+                'Required: exactly one selector, issue_url or repository_id and issue_number together. '
+                'Optional: cursor.')
+            variant['oneOf'] = [
+                {'required': ['issue_url'],
+                 'not': {'anyOf': [{'required': ['repository_id']},
+                                   {'required': ['issue_number']}]}},
+                {'required': ['repository_id', 'issue_number'],
+                 'not': {'required': ['issue_url']}},
+            ]
+        operations.append(variant)
+    return {'type': 'object', 'properties': properties, 'required': ['operation'],
+            'additionalProperties': False, 'oneOf': operations}
+
+
+def discovery_error(action, fields=()):
+    """Return safe, actionable error identifiers without echoing argument values."""
+    fields = sorted(fields)
+    if fields and all(re.fullmatch(r'[a-z][a-z0-9_]*', field) for field in fields):
+        action += '_' + '_'.join(fields)
+    return ValueError('discover_' + action)
+
+
+def validate_discovery_arguments(properties, arguments):
+    if not isinstance(arguments, dict):
+        raise discovery_error('invalid_arguments')
+    if 'operation' not in arguments:
+        raise discovery_error('missing_operation')
+    operation = arguments['operation']
+    if not isinstance(operation, str) or operation not in discovery.OPERATIONS:
+        raise discovery_error('unsupported_operation')
+
+    required, optional = discovery.OPERATIONS[operation]
+    missing = required - arguments.keys()
+    if missing:
+        raise discovery_error('missing_argument', missing)
+    extra = arguments.keys() - {'operation'} - required - optional
+    if extra:
+        raise discovery_error('unsupported_argument', extra)
+    for name in sorted(arguments.keys() - {'operation'}):
+        if not valid_argument(properties[name], arguments[name]):
+            raise discovery_error('invalid_argument', {name})
+
+    if operation == 'issue':
+        has_url = 'issue_url' in arguments
+        has_repository = 'repository_id' in arguments
+        has_number = 'issue_number' in arguments
+        if has_url and (has_repository or has_number):
+            raise discovery_error('conflicting_issue_selector')
+        if has_repository and not has_number:
+            raise discovery_error('missing_argument', {'issue_number'})
+        if has_number and not has_repository:
+            raise discovery_error('missing_argument', {'repository_id'})
+        if not has_url and not (has_repository and has_number):
+            raise discovery_error('missing_issue_selector')
+
+
 def reply(method, params):
     if method == 'initialize':
         return {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}},
@@ -314,15 +385,24 @@ def reply(method, params):
     if method == 'ping':
         return {}
     if method == 'tools/list':
-        return {'tools': [{'name': name, 'description': description, 'inputSchema': {
-            'type': 'object', 'properties': properties, 'required': REQUIRED_ARGUMENTS.get(name, list(properties)),
-            'additionalProperties': False}} for name, (description, properties, _) in TOOLS.items()]}
-    _, schema, operation = TOOLS[params['name']]
+        result = []
+        for name, (description, properties, _) in TOOLS.items():
+            schema = (discovery_input_schema(properties) if name == 'discover' else {
+                'type': 'object', 'properties': properties,
+                'required': REQUIRED_ARGUMENTS.get(name, list(properties)),
+                'additionalProperties': False})
+            result.append({'name': name, 'description': description, 'inputSchema': schema})
+        return {'tools': result}
+    name = params.get('name')
+    if not isinstance(name, str) or name not in TOOLS:
+        raise ValueError('unknown_tool')
+    _, schema, operation = TOOLS[name]
     args = params.get('arguments', {})
-    name = params['name']
-    if (not isinstance(args, dict) or not args.keys() <= schema.keys()
-            or not set(REQUIRED_ARGUMENTS.get(name, schema)) <= args.keys()
-             or any(not valid_argument(schema[key], value) for key, value in args.items())):
+    if name == 'discover':
+        validate_discovery_arguments(schema, args)
+    elif (not isinstance(args, dict) or not args.keys() <= schema.keys()
+          or not set(REQUIRED_ARGUMENTS.get(name, schema)) <= args.keys()
+          or any(not valid_argument(schema[key], value) for key, value in args.items())):
         raise ValueError('invalid_tool_arguments')
     result = operation(**args)
     return {'content': [{'type': 'text', 'text': discovery.serialized(result) if name == 'discover'

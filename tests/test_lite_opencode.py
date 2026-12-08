@@ -581,17 +581,81 @@ class ConsumerRouting(unittest.TestCase):
         read.assert_called_once_with('https://github.com/team/first/issues/5')
         self.assertFalse(mcp.local.PROPOSALS.exists())
 
+    def test_discovery_tool_schema_tracks_operation_contract(self):
+        tools = mcp.reply('tools/list', {})['tools']
+        discover = next(tool for tool in tools if tool['name'] == 'discover')
+        schema = discover['inputSchema']
+        variants = schema['oneOf']
+        by_operation = {item['properties']['operation']['const']: item for item in variants}
+        self.assertEqual(set(by_operation), set(mcp.discovery.OPERATIONS))
+        for operation, (required, optional) in mcp.discovery.OPERATIONS.items():
+            with self.subTest(operation=operation):
+                variant = by_operation[operation]
+                self.assertEqual(set(variant['properties']), {'operation'} | required | optional)
+                self.assertEqual(variant['required'], ['operation', *sorted(required)])
+                self.assertFalse(variant['additionalProperties'])
+                self.assertIn('Required:', variant['description'])
+                self.assertIn('Optional:', variant['description'])
+        issue = by_operation['issue']
+        self.assertEqual(issue['oneOf'][0]['required'], ['issue_url'])
+        self.assertEqual(issue['oneOf'][1]['required'], ['repository_id', 'issue_number'])
+        self.assertEqual(discover['inputSchema']['properties']['line']['pattern'], '^[1-9][0-9]{0,4}$')
+        self.assertEqual(discover['inputSchema']['properties']['cursor']['pattern'],
+                         '^[0-9a-f]{24}:[0-9]{1,6}$')
+
+    def test_discovery_validation_errors_are_actionable_and_side_effect_free(self):
+        self.github_registry()
+        self.register_policy()
+        url = 'https://github.com/team/first/issues/5'
+        before = {path: path.read_bytes() for path in self.directory.rglob('*') if path.is_file()}
+        invalid = [
+            ({}, 'discover_missing_operation'),
+            ({'operation': 'unsupported'}, 'discover_unsupported_operation'),
+            ({'operation': 'scope', 'repository': 'one'}, 'discover_missing_argument_scope'),
+            ({'operation': 'source', 'repository': 'one', 'scope': 'value-scope'},
+             'discover_missing_argument_path'),
+            ({'operation': 'replay', 'issue_url': url}, 'discover_missing_argument_cursor'),
+            ({'operation': 'tree', 'repository': 'one', 'scope': 'value-scope', 'path': 'module.py'},
+             'discover_unsupported_argument_path'),
+            ({'operation': 'issue'}, 'discover_missing_issue_selector'),
+            ({'operation': 'issue', 'repository_id': 'one'}, 'discover_missing_argument_issue_number'),
+            ({'operation': 'issue', 'issue_number': 5}, 'discover_missing_argument_repository_id'),
+            ({'operation': 'issue', 'issue_url': url,
+              'repository_id': 'one', 'issue_number': 5}, 'discover_conflicting_issue_selector'),
+            ({'operation': 'issue', 'repository_id': 'one', 'issue_number': True},
+             'discover_invalid_argument_issue_number'),
+            ({'operation': 'scope', 'repository': [], 'scope': 'value-scope'},
+             'discover_invalid_argument_repository'),
+        ]
+        samples = {'issue_url': url, 'repository_id': 'one', 'issue_number': 5,
+                   'repository': 'one', 'scope': 'value-scope', 'path': 'module.py',
+                   'cursor': 'a' * 24 + ':1', 'requirement': 'Fix the admitted value'}
+        for operation, (required, _) in mcp.discovery.OPERATIONS.items():
+            for missing in required:
+                arguments = {'operation': operation}
+                arguments.update({name: samples[name] for name in required if name != missing})
+                invalid.append((arguments, 'discover_missing_argument_' + missing))
+        with patch.object(mcp.github, 'read_issue') as read:
+            for arguments, error in invalid:
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, '^' + error + '$'):
+                    call('discover', **arguments)
+            read.assert_not_called()
+        self.assertEqual(before, {path: path.read_bytes() for path in self.directory.rglob('*') if path.is_file()})
+        self.assertFalse(mcp.discovery.EVIDENCE.exists())
+        self.assertFalse(mcp.local.PROPOSALS.exists())
+        self.assertFalse(mcp.WORK.exists())
+
     def test_issue_discovery_rejects_bad_selectors_before_fetch(self):
         self.github_registry()
         invalid = [
-            ({'repository_id': 'one'}, 'invalid_issue_selector'),
-            ({'issue_number': 5}, 'invalid_issue_selector'),
+            ({'repository_id': 'one'}, 'discover_missing_argument_issue_number'),
+            ({'issue_number': 5}, 'discover_missing_argument_repository_id'),
             ({'issue_url': 'https://github.com/team/first/issues/5',
-              'repository_id': 'one', 'issue_number': 5}, 'invalid_issue_selector'),
-            ({'repository_id': 'one', 'issue_number': 0}, 'invalid_tool_arguments'),
-            ({'repository_id': 'one', 'issue_number': -1}, 'invalid_tool_arguments'),
-            ({'repository_id': 'one', 'issue_number': True}, 'invalid_tool_arguments'),
-            ({'repository_id': 'one', 'issue_number': '5'}, 'invalid_tool_arguments'),
+              'repository_id': 'one', 'issue_number': 5}, 'discover_conflicting_issue_selector'),
+            ({'repository_id': 'one', 'issue_number': 0}, 'discover_invalid_argument_issue_number'),
+            ({'repository_id': 'one', 'issue_number': -1}, 'discover_invalid_argument_issue_number'),
+            ({'repository_id': 'one', 'issue_number': True}, 'discover_invalid_argument_issue_number'),
+            ({'repository_id': 'one', 'issue_number': '5'}, 'discover_invalid_argument_issue_number'),
             ({'repository_id': 'missing', 'issue_number': 5}, 'unknown_repository'),
         ]
         with redirect_stderr(StringIO()), patch.object(mcp.github, 'read_issue') as read:
@@ -741,7 +805,7 @@ class ConsumerRouting(unittest.TestCase):
                          '../two/module.py', '.git/config', 'a\\module.py', 'C:/module.py', 'module.py:stream'):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     call('discover', operation='source', path=name, **route)
-            with self.assertRaisesRegex(ValueError, 'invalid_discovery_arguments'):
+            with self.assertRaisesRegex(ValueError, 'discover_unsupported_argument_path'):
                 call('discover', operation='tree', path='module.py', **route)
 
     def test_discovery_pages_explicitly_and_requires_same_content(self):
