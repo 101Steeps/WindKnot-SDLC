@@ -80,6 +80,41 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual({e['role'] for e in result['provenance'][0]['edits'].values()},
                          {'production', 'test'})
 
+    def test_interrupted_receipt_without_candidate_hash_blocks_without_replay_or_mutation(self):
+        self.build(self.artifact(GOOD, TEST))
+        receipt_path = self.store / 'run1/results.json'
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        receipt.pop('candidate_sha256')
+        receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+        before = {path.relative_to(self.store).as_posix(): path.read_bytes()
+                  for path in self.store.rglob('*') if path.is_file()}
+
+        with patch.object(lite, 'run', side_effect=AssertionError('interrupted mission replayed')) as run:
+            with self.assertRaisesRegex(
+                    ValueError, '^interrupted_requires_reconciliation_no_automatic_replay$'):
+                lite.resume('run1')
+        run.assert_not_called()
+        after = {path.relative_to(self.store).as_posix(): path.read_bytes()
+                 for path in self.store.rglob('*') if path.is_file()}
+        self.assertEqual(after, before)
+
+    def test_tampered_candidate_hash_blocks_resume_without_replay_or_mutation(self):
+        self.build(self.artifact(GOOD, TEST))
+        receipt_path = self.store / 'run1/results.json'
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        receipt['candidate_sha256'] = '0' * 64
+        receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+        before = {path.relative_to(self.store).as_posix(): path.read_bytes()
+                  for path in self.store.rglob('*') if path.is_file()}
+
+        with patch.object(lite, 'run', side_effect=AssertionError('stale candidate replayed')) as run:
+            with self.assertRaisesRegex(ValueError, '^unattributed_edit$'):
+                lite.resume('run1')
+        run.assert_not_called()
+        after = {path.relative_to(self.store).as_posix(): path.read_bytes()
+                 for path in self.store.rglob('*') if path.is_file()}
+        self.assertEqual(after, before)
+
     def test_dispatch_budgets_complete_prompt_and_uses_exact_excerpts(self):
         receipt = {'calls': []}
         source = OLD + b'# Unrelated filler\n' * 500
