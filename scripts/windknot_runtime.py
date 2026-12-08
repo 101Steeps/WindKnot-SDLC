@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import re
@@ -290,6 +291,31 @@ class Runtime:
                 'entries': ledger['entries'], 'pending_count': pending,
                 'completed_count': completed}
 
+    @staticmethod
+    def session_outcome_report(commit, exit_code, session_failure, summary):
+        """Describe only what the managed session can prove after its CLI exits."""
+        if type(exit_code) is not int:
+            exit_code = None
+        failure = (session_failure if isinstance(session_failure, str)
+                   and session_failure.isidentifier() else None)
+        retry_reason = summary.get('terminal_reason')
+        if not retry_reason and summary.get('uncertain'):
+            retry_reason = summary.get('uncertain_reason') or 'tool_outcome_unknown'
+        if failure or retry_reason:
+            state = 'BLOCKED'
+            reason = failure or retry_reason
+        else:
+            state = 'INCOMPLETE'
+            reason = 'task_completion_unverified'
+        message = ('INCOMPLETE: task completion unverified; termination unknown'
+                   if state == 'INCOMPLETE' else 'BLOCKED: ' + reason)
+        return {'schema': 1, 'commit': commit, 'process_exit_code': exit_code,
+                'session_failure': failure, 'state': state, 'reason': reason, 'message': message,
+                'retry_summary_sha256': digest(encode(summary)),
+                'termination_reason': 'unknown', 'activity': 'unknown',
+                'retrieval': 'unknown', 'task_completion': 'unverified',
+                'review': 'pending', 'integration': 'not_applied'}
+
     def log(self):
         for path in sorted((self.home / 'events').glob('*.json'))[-30:]:
             item = read_json(path)
@@ -527,18 +553,23 @@ class Runtime:
                     print('Cloud escalation: separate owner approval required', flush=True)
                     session_error = None
                     outcome = None
+                    summary = None
+                    summary_persisted = False
                     try:
                         try:
                             outcome = run()
+                        except KeyboardInterrupt:
+                            session_error = Blocked('managed_opencode_session_interrupted')
                         except Exception:
                             session_error = Blocked('managed_opencode_session_failed')
-                        if outcome != 0:
+                        if session_error is None and (type(outcome) is not int or outcome != 0):
                             session_error = Blocked('managed_opencode_session_failed')
                     finally:
                         try:
                             summary = self.retry_summary(run)
                             self.event_required('invalid_call_retry_summary', commit=commit,
                                                 summary=summary)
+                            summary_persisted = True
                         except Blocked as audit_error:
                             if session_error is None:
                                 session_error = Blocked('retry_summary_persistence_failed')
@@ -546,6 +577,28 @@ class Runtime:
                                 print('Retry summary persistence failed after session failure.',
                                       file=sys.stderr)
                                 session_error.__cause__ = audit_error
+                    if summary is not None and summary_persisted:
+                        report = self.session_outcome_report(
+                            commit, outcome,
+                            str(session_error) if session_error is not None else None,
+                            summary)
+                        report_sha256 = digest(encode(report))
+                        try:
+                            self.event_required('managed_session_outcome', report=report,
+                                                report_sha256=report_sha256)
+                        except Blocked as audit_error:
+                            if session_error is None:
+                                session_error = Blocked('managed_session_outcome_persistence_failed')
+                            else:
+                                print('Session outcome report persistence failed after session failure.',
+                                      file=sys.stderr)
+                                session_error.__cause__ = audit_error
+                        else:
+                            print(json.dumps({'managed_session_outcome': report,
+                                              'report_sha256': report_sha256},
+                                             sort_keys=True, separators=(',', ':')), flush=True)
+                            if report['state'] == 'BLOCKED' and session_error is None:
+                                session_error = Blocked(report['reason'])
                     if session_error is not None:
                         raise session_error
             except Blocked as error:
