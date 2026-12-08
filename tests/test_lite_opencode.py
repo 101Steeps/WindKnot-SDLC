@@ -727,11 +727,59 @@ class ConsumerRouting(unittest.TestCase):
             raise ValueError('unknown_repository')
         with self.assertRaisesRegex(ValueError, '^unknown_repository$'):
             self.run_guarded_discovery(guard, arguments, fail_after_dispatch)
-        self.assertEqual(guard.summary()['failed_total'], 0)
+        self.assertEqual(guard.summary()['failed_total'], 1)
         self.assertFalse(guard.summary()['uncertain'])
         self.assertEqual(self.run_guarded_discovery(guard, arguments,
                                                    lambda: {'status': 'success'}),
                          {'status': 'success'})
+
+    def test_repeated_read_only_discovery_errors_consume_bounded_budget(self):
+        guard = self.retry_guard('8' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+
+        def unknown_repository():
+            raise ValueError('unknown_repository')
+
+        with self.assertRaisesRegex(ValueError, '^unknown_repository$'):
+            self.run_guarded_discovery(guard, arguments, unknown_repository)
+        first = guard.summary()
+        self.assertEqual(first['failed_total'], 1)
+        self.assertFalse(first['uncertain'])
+
+        scopes = {'operation': 'scopes', 'repository': 'one'}
+        self.assertEqual(self.run_guarded_discovery(
+            guard, scopes, lambda: {'status': 'success'}), {'status': 'success'})
+        self.assertFalse(guard.summary()['uncertain'])
+
+        with self.assertRaisesRegex(
+                ValueError, '^blocked_repeated_invalid_call_unknown_repository$'):
+            self.run_guarded_discovery(guard, arguments, unknown_repository)
+        self.assertEqual(guard.summary()['failed_total'], 2)
+        self.assertFalse(guard.summary()['uncertain'])
+
+        never_dispatch = unittest.mock.Mock(side_effect=AssertionError('exhausted call dispatched'))
+        with self.assertRaisesRegex(
+                ValueError, '^blocked_repeated_invalid_call_unknown_repository$'):
+            self.run_guarded_discovery(guard, arguments, never_dispatch)
+        never_dispatch.assert_not_called()
+
+    def test_distinct_read_only_discovery_errors_consume_launch_budget(self):
+        guard = self.retry_guard('9' * 32)
+        calls = unittest.mock.Mock(side_effect=ValueError('unknown_repository'))
+        for index in range(1, mcp.RETRY_LIMIT_PER_LAUNCH + 1):
+            arguments = {'operation': 'issue', 'issue_url': f'https://example.test/repo/{index}'}
+            expected = ('^blocked_invalid_call_budget_exhausted_unknown_repository$'
+                        if index == mcp.RETRY_LIMIT_PER_LAUNCH else '^unknown_repository$')
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, expected):
+                self.run_guarded_discovery(guard, arguments, calls)
+        self.assertEqual(calls.call_count, mcp.RETRY_LIMIT_PER_LAUNCH)
+        never_dispatch = unittest.mock.Mock(side_effect=AssertionError('exhausted call dispatched'))
+        with self.assertRaisesRegex(
+                ValueError, '^blocked_invalid_call_budget_exhausted_unknown_repository$'):
+            self.run_guarded_discovery(
+                guard, {'operation': 'issue', 'issue_url': 'https://example.test/repo/7'},
+                never_dispatch)
+        never_dispatch.assert_not_called()
 
     def test_ordinary_runtime_discovery_error_releases_reservation_without_leaking_text(self):
         guard = self.retry_guard('c' * 32)
@@ -743,10 +791,75 @@ class ConsumerRouting(unittest.TestCase):
         summary = guard.summary()
         self.assertFalse(summary['uncertain'])
         self.assertEqual(summary['pending_count'], 0)
+        self.assertEqual(summary['failed_total'], 0)
         self.assertEqual(self.run_guarded_discovery(guard, arguments,
                                                    lambda: {'status': 'success'}),
                          {'status': 'success'})
         self.assertNotIn('private backend diagnostic', json.dumps(summary))
+
+    def test_transient_discovery_failures_do_not_consume_invalid_call_budget(self):
+        guard = self.retry_guard('e' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        errors = (ValueError('discovery_unavailable'),
+                  Blocked('discovery_evidence_busy_retry'),
+                  ValueError('github_issue_unavailable'),
+                  ValueError('github_issue_rate_limited'), OSError('private network detail'))
+        calls = unittest.mock.Mock(side_effect=[*errors, {'status': 'success'}])
+        expected = ('discovery_unavailable', 'discovery_evidence_busy_retry',
+                    'github_issue_unavailable', 'github_issue_rate_limited',
+                    'operation_unavailable')
+        for reason in expected:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, '^' + reason + '$'):
+                self.run_guarded_discovery(guard, arguments, calls)
+            summary = guard.summary()
+            self.assertFalse(summary['uncertain'])
+            self.assertEqual(summary['pending_count'], 0)
+            self.assertEqual(summary['failed_total'], 0)
+        self.assertEqual(self.run_guarded_discovery(guard, arguments, calls), {'status': 'success'})
+        self.assertEqual(calls.call_count, 6)
+
+    def test_explicit_or_unclassified_value_error_consumes_budget_after_safe_sanitization(self):
+        failures = ((ValueError('operation_unavailable'), 'operation_unavailable'),
+                    (ValueError('private backend failure'), 'operation_unavailable'),
+                    (ValueError('github_issue_access_denied'), 'github_issue_access_denied'))
+        for index, (error, reason) in enumerate(failures, start=1):
+            guard = self.retry_guard(str(index) * 32)
+            arguments = {'operation': 'issue', 'issue_url': f'https://example.test/repo/{index}'}
+            with self.subTest(index=index), self.assertRaisesRegex(
+                    ValueError, '^' + reason + '$'):
+                self.run_guarded_discovery(
+                    guard, arguments, lambda error=error: (_ for _ in ()).throw(error))
+            summary = guard.summary()
+            self.assertEqual(summary['failed_total'], 1)
+            self.assertFalse(summary['uncertain'])
+            self.assertNotIn('private backend failure', json.dumps(summary))
+
+    def test_discovery_failure_budget_persistence_error_fails_closed(self):
+        guard = self.retry_guard('f' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        original = mcp.store_atomic_json
+        writes = 0
+
+        def fail_failure_write(path, value):
+            nonlocal writes
+            writes += 1
+            if writes == 2:
+                raise OSError('private ledger storage failure')
+            return original(path, value)
+
+        with patch.object(mcp, 'store_atomic_json', side_effect=fail_failure_write):
+            with self.assertRaisesRegex(ValueError, '^retry_ledger_unavailable$'):
+                self.run_guarded_discovery(
+                    guard, arguments, lambda: (_ for _ in ()).throw(ValueError('unknown_repository')))
+        self.assertEqual(writes, 2)
+        summary = guard.summary()
+        self.assertTrue(summary['uncertain'])
+        self.assertEqual(summary['pending_count'], 0)
+        self.assertEqual(summary['failed_total'], 0)
+        never_dispatch = unittest.mock.Mock(side_effect=AssertionError('blocked call dispatched'))
+        with self.assertRaisesRegex(ValueError, '^retry_ledger_unavailable$'):
+            self.run_guarded_discovery(guard, arguments, never_dispatch)
+        never_dispatch.assert_not_called()
 
     def test_post_dispatch_mutation_error_remains_fail_closed(self):
         guard = self.retry_guard('a' * 32)
@@ -1432,11 +1545,36 @@ class GitHubRetrieval(unittest.TestCase):
     def test_reports_unavailable_oversized_and_redirected_issues(self):
         with patch.object(mcp.github, 'build_opener') as opener:
             open_request = opener.return_value.open
-            for code, result in [(404, 'not_found_or_inaccessible'), (403, 'access_denied_or_rate_limited'),
-                                 (302, 'redirect_not_allowed'), (503, 'unavailable')]:
-                open_request.side_effect = HTTPError(self.URL, code, None, {}, BytesIO())
+            for code, result, headers, body in [
+                (404, 'not_found_or_inaccessible', {}, b''),
+                (403, 'access_denied', {}, consumer.encode(
+                    {'message': 'Resource not accessible by integration'})),
+                (429, 'rate_limited', {}, b''),
+                (302, 'redirect_not_allowed', {}, b''),
+                (503, 'unavailable', {}, b''),
+            ]:
+                open_request.side_effect = HTTPError(self.URL, code, None, headers, BytesIO(body))
                 with self.assertRaisesRegex(ValueError, result):
                     mcp.github.fetch_issue(self.URL)
+            for body in (b'', b'{', b'\xff', consumer.encode({'status': 'forbidden'})):
+                open_request.side_effect = HTTPError(self.URL, 403, None, {}, BytesIO(body))
+                with self.subTest(body_length=len(body)), self.assertRaisesRegex(
+                        ValueError, '^github_issue_unavailable$'):
+                    mcp.github.fetch_issue(self.URL)
+            for headers in ({'X-RateLimit-Remaining': '0'}, {'Retry-After': '60'}):
+                open_request.side_effect = HTTPError(self.URL, 403, None, headers, BytesIO())
+                with self.subTest(headers=tuple(headers)), self.assertRaisesRegex(
+                        ValueError, '^github_issue_rate_limited$'):
+                    mcp.github.fetch_issue(self.URL)
+            secondary = {'message': 'You have exceeded a secondary rate limit. Please wait.'}
+            open_request.side_effect = HTTPError(
+                self.URL, 403, None, {}, BytesIO(consumer.encode(secondary)))
+            with self.assertRaisesRegex(ValueError, '^github_issue_rate_limited$'):
+                mcp.github.fetch_issue(self.URL)
+            open_request.side_effect = HTTPError(
+                self.URL, 403, None, {}, BytesIO(b'x' * (mcp.github.MAX_ERROR_RESPONSE + 1)))
+            with self.assertRaisesRegex(ValueError, '^github_issue_unavailable$'):
+                mcp.github.fetch_issue(self.URL)
             open_request.side_effect = URLError('private detail')
             with self.assertRaisesRegex(ValueError, '^github_issue_unavailable$'):
                 mcp.github.fetch_issue(self.URL)

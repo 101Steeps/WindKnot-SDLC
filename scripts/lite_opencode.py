@@ -43,6 +43,10 @@ RETRY_LEDGER_MAX_BYTES = 8192
 RETRY_LIMIT_PER_SIGNATURE = 2
 RETRY_LIMIT_PER_LAUNCH = 6
 RETRY_MAX_COMPLETED_MUTATIONS = 64
+TRANSIENT_DISCOVERY_FAILURES = frozenset({
+    'discovery_unavailable', 'discovery_evidence_busy_retry', 'github_issue_unavailable',
+    'github_issue_rate_limited',
+})
 RETRY_IDENTITY_FIELDS = {'repository', 'repository_id', 'issue_url', 'issue_number',
                          'scope', 'mission', 'proposal', 'task', 'cursor', 'path', 'line'}
 def is_mutating_call(name, arguments):
@@ -748,6 +752,29 @@ class InvalidCallLedger:
                 state['pending'].remove(signature)
                 self._write(state)
 
+    def _finish_read_failure(self, dispatch_signature, failure_signature, reason=None):
+        """Release a read reservation and optionally charge its deterministic failure atomically."""
+        with self.thread_lock:
+            with self._locked():
+                state = self._read()
+                if dispatch_signature not in state['pending']:
+                    raise Blocked('retry_ledger_pending_call_missing')
+                state['pending'].remove(dispatch_signature)
+                if reason is None:
+                    self._write(state)
+                else:
+                    self._increment_failure(state, failure_signature, reason)
+
+    def _finish_discovery_failure(self, dispatch_signature, signature, error, reason):
+        deterministic = (type(error) in (ValueError, Blocked)
+                         and reason not in TRANSIENT_DISCOVERY_FAILURES)
+        try:
+            self._finish_read_failure(dispatch_signature, signature,
+                                      reason if deterministic else None)
+        except Blocked:
+            self.local_blocked_reason = 'retry_ledger_unavailable'
+            raise ValueError('retry_ledger_unavailable') from None
+
     def _complete(self, signature):
         with self.thread_lock:
             with self._locked():
@@ -811,12 +838,9 @@ class InvalidCallLedger:
                 RecursionError, Blocked, subprocess.SubprocessError) as error:
             reason = self.safe_reason(error)
             if tool == 'discover':
-                # Read-only discovery failures are safe to retry after the
-                # operation returns an ordinary, classified error.
-                try:
-                    self._finish_read(dispatch_signature)
-                except Blocked:
-                    self.local_blocked_reason = 'tool_outcome_unknown'
+                # Deterministic failures consume the existing bounded budget;
+                # transient infrastructure failures remain recoverable.
+                self._finish_discovery_failure(dispatch_signature, signature, error, reason)
             else:
                 self.local_blocked_reason = 'tool_outcome_unknown'
                 try:
@@ -827,13 +851,10 @@ class InvalidCallLedger:
             raise ValueError(reason) from None
         except Exception as error:
             if tool == 'discover':
-                # RuntimeError and other ordinary discovery exceptions are
-                # also safe to retry once dispatch has conclusively returned.
+                # Generic runtime failures remain recoverable and are not
+                # counted as deterministic invalid calls.
                 reason = self.safe_reason(error)
-                try:
-                    self._finish_read(dispatch_signature)
-                except Blocked:
-                    self.local_blocked_reason = 'tool_outcome_unknown'
+                self._finish_discovery_failure(dispatch_signature, signature, error, reason)
                 raise ValueError(reason) from None
             # Non-discovery operations may have effects even when the error
             # type is unfamiliar; retain the reservation and fail closed.
