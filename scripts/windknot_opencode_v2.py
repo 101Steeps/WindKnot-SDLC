@@ -30,6 +30,12 @@ MAX_REQUEST = 262144
 LOOPBACK_PROVIDER = {'settings': {'baseURL': 'http://127.0.0.1:11434/v1'}}
 TOOL_NAMES = {'discover', 'status', 'requirements', 'propose', 'progress', 'telemetry', 'prepare_escalation'}
 TOOLS = sorted('lite_' + name for name in TOOL_NAMES)
+READ_ONLY_TOOL_NAMES = ('lite_discover', 'lite_requirements', 'lite_status', 'lite_telemetry')
+READ_ONLY_DENIED_TOOL_NAMES = ('lite_prepare_escalation', 'lite_progress', 'lite_propose')
+READ_ONLY_SYSTEM = ('Read the supplied issue and repository context only. Use only the approved read-only '
+                    'discovery, status, requirements and telemetry tools. Never propose, progress, '
+                    'escalate, write, or claim task completion. Report inaccessible evidence as unknown.')
+READ_ONLY_PERMISSION_SHA256 = '091b7dcf829f56b2e5cd538989760fdd8c9a185a403cad5f8371f3e09933cb46'
 MCP_API = '/api/experimental/mcp/lite'
 
 
@@ -273,6 +279,71 @@ def profile(request):
     return config
 
 
+def read_only_permission_material():
+    """Return the fixed, hash-pinned permissions for an isolated candidate probe."""
+    return {'policies': [rule('tool.use', '*', 'deny'),
+                         *(rule('tool.use', name + ':*', 'deny')
+                           for name in READ_ONLY_DENIED_TOOL_NAMES),
+                         *(rule('tool.use', name + ':*', 'allow')
+                           for name in READ_ONLY_TOOL_NAMES)],
+            'agent_permissions': [rule('*', '*', 'deny'),
+                                  *(rule(name, '*', 'deny')
+                                    for name in READ_ONLY_DENIED_TOOL_NAMES),
+                                  *(rule(name, '*', 'allow')
+                                    for name in READ_ONLY_TOOL_NAMES)],
+            'system': READ_ONLY_SYSTEM}
+
+
+def read_only_permission_digest():
+    encoded = json.dumps(read_only_permission_material(), sort_keys=True,
+                         separators=(',', ':'), ensure_ascii=True).encode('ascii')
+    return digest(encoded)
+
+
+def verify_read_only_profile(config):
+    """Fail closed unless a candidate-only config exactly matches the pinned read-only profile."""
+    material = read_only_permission_material()
+    if not isinstance(config, dict):
+        raise Blocked('opencode_read_only_profile_hash_or_permissions_mismatch')
+    configured_policies = config.get('policies')
+    agents = config.get('agents')
+    agent = agents.get(AGENT) if isinstance(agents, dict) else None
+    if (not isinstance(configured_policies, list)
+            or any(not isinstance(item, dict) for item in configured_policies)
+            or not isinstance(agent, dict)):
+        raise Blocked('opencode_read_only_profile_hash_or_permissions_mismatch')
+    policies = [item for item in configured_policies
+                if item.get('action') == 'tool.use']
+    permissions = agent.get('permissions')
+    expected_policies = material['policies']
+    if (policies != expected_policies
+            or permissions != material['agent_permissions']
+            or agent.get('system') != material['system']
+            or read_only_permission_digest() != READ_ONLY_PERMISSION_SHA256):
+        raise Blocked('opencode_read_only_profile_hash_or_permissions_mismatch')
+    return READ_ONLY_PERMISSION_SHA256
+
+
+def read_only_profile(request):
+    """Derive a read-only candidate profile without modifying the production template."""
+    config = profile(request)
+    material = read_only_permission_material()
+    config['policies'] = ([item for item in config['policies']
+                           if item.get('action') != 'tool.use'] + material['policies'])
+    config['agents'][AGENT]['permissions'] = material['agent_permissions']
+    config['agents'][AGENT]['system'] = material['system']
+    verify_read_only_profile(config)
+    return config
+
+
+def session_profile(request, profile_mode):
+    if profile_mode == 'production':
+        return profile(request)
+    if profile_mode == 'candidate_read_only' and request.get('channel') == 'candidate':
+        return read_only_profile(request)
+    raise Blocked('opencode_candidate_read_only_profile_unavailable')
+
+
 class BasicJobLimits(ctypes.Structure):
     _fields_ = [('per_process', ctypes.c_longlong), ('per_job', ctypes.c_longlong),
                 ('flags', wintypes.DWORD), ('min_working_set', ctypes.c_size_t),
@@ -451,7 +522,9 @@ def verify_config(server, workspace, config):
         raise Blocked('opencode_effective_configuration_mismatch')
 
 
-def verify_profile(server, config):
+def verify_profile(server, config, *, read_only=False):
+    if read_only:
+        verify_read_only_profile(config)
     agents = server.location_data('/api/agent')
     lite = [agent for agent in agents if agent['id'] == AGENT]
     configured = config['agents'][AGENT]['permissions']
@@ -515,8 +588,9 @@ def managed_profile(workspace, config, gateway):
 
 @contextmanager
 def open_session(request):
+    profile_mode = request.get('profile_mode', 'production')
     workspace = Path(request['workspace']).resolve()
-    config = profile(request)
+    config = session_profile(request, profile_mode)
     if digest(Path(request['opencode']).read_bytes()) != request['opencode_sha256']:
         raise Blocked('opencode_executable_hash_mismatch')
     challenge = secrets.token_hex(16)
@@ -536,12 +610,18 @@ def open_session(request):
             version = server.startup()
             verify_config(server, workspace, config)
             server.connect()
-            verify_profile(server, config)
+            verify_profile(server, config, read_only=profile_mode == 'candidate_read_only')
             tools = verify_catalogue(receipts, challenge, request)
-            yield {
+            result = {
                 'identity': request['identity'], 'backend_path': request['backend_path'],
                 'agent': AGENT, 'model': 'ollama/' + MODEL, 'opencode_version': version,
                 'tools': tools, 'provider': 'ollama', 'local_only': True, 'mcp_connected': True
-            }, server.run
+            }
+            if profile_mode == 'candidate_read_only':
+                result['profile'] = {'mode': profile_mode,
+                                     'permissions_sha256': READ_ONLY_PERMISSION_SHA256,
+                                     'allowed_tools': list(READ_ONLY_TOOL_NAMES),
+                                     'denied_tools': list(READ_ONLY_DENIED_TOOL_NAMES)}
+            yield result, server.run
         finally:
             server.close()

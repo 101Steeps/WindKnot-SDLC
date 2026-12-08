@@ -1,5 +1,6 @@
 """Startup regression tests and a separate opt-in live OpenCode qualification."""
 from pathlib import Path
+import json
 import os
 import sys
 from tempfile import TemporaryDirectory
@@ -41,6 +42,68 @@ class OpenCodeStartupTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, 'profile_restrictions_mismatch'):
             adapter.profile(self.request)
 
+    def test_candidate_read_only_profile_is_hash_pinned_and_preserves_template(self):
+        original = self.template.read_bytes()
+        request = {**self.request, 'channel': 'candidate'}
+        config = adapter.session_profile(request, 'candidate_read_only')
+        self.assertEqual(self.template.read_bytes(), original)
+        self.assertEqual(adapter.verify_read_only_profile(config),
+                         '091b7dcf829f56b2e5cd538989760fdd8c9a185a403cad5f8371f3e09933cb46')
+        effective = [item for item in config['policies'] if item['action'] == 'tool.use']
+        self.assertEqual(effective, adapter.read_only_permission_material()['policies'])
+        self.assertEqual(config['agents']['lite']['permissions'],
+                         adapter.read_only_permission_material()['agent_permissions'])
+        for name in adapter.READ_ONLY_DENIED_TOOL_NAMES:
+            self.assertIn({'action': 'tool.use', 'resource': name + ':*', 'effect': 'deny'}, effective)
+        self.assertEqual(set(adapter.READ_ONLY_TOOL_NAMES) | set(adapter.READ_ONLY_DENIED_TOOL_NAMES),
+                         set(adapter.TOOLS))
+        with self.assertRaisesRegex(Blocked, '^opencode_candidate_read_only_profile_unavailable$'):
+            adapter.session_profile({**self.request, 'channel': 'stable'}, 'candidate_read_only')
+        changed = json.loads(json.dumps(config))
+        changed['agents']['lite']['permissions'].append(
+            {'action': 'lite_propose', 'resource': '*', 'effect': 'allow'})
+        with self.assertRaisesRegex(Blocked, '^opencode_read_only_profile_hash_or_permissions_mismatch$'):
+            adapter.verify_read_only_profile(changed)
+        summary = {'mode': 'candidate_read_only', 'permissions_sha256': adapter.READ_ONLY_PERMISSION_SHA256,
+                   'allowed_tools': list(adapter.READ_ONLY_TOOL_NAMES),
+                   'denied_tools': list(adapter.READ_ONLY_DENIED_TOOL_NAMES)}
+        self.assertLessEqual(len(json.dumps(summary, separators=(',', ':')).encode()), 512)
+
+    def test_effective_read_only_agent_permissions_are_verified_exactly(self):
+        config = adapter.session_profile({**self.request, 'channel': 'candidate'},
+                                         'candidate_read_only')
+        defaults = [{'action': '*', 'resource': '*', 'effect': 'allow'},
+                    {'action': 'read', 'resource': '*.env', 'effect': 'ask'},
+                    {'action': 'read', 'resource': '*.env.*', 'effect': 'ask'},
+                    {'action': 'read', 'resource': '*.env.example', 'effect': 'allow'}]
+        suffix = [{'action': 'browser', 'resource': '*', 'effect': 'deny'},
+                  {'action': 'skill', 'resource': 'browser', 'effect': 'deny'}]
+
+        class Server:
+            def __init__(self, permissions):
+                self.permissions = permissions
+
+            def location_data(self, path):
+                if path == '/api/agent':
+                    return [{'id': 'lite', 'mode': 'primary', 'hidden': False,
+                             'model': {'id': adapter.MODEL, 'providerID': 'ollama'},
+                             'permissions': self.permissions}]
+                if path == '/api/provider':
+                    return [{'id': 'ollama', 'settings': {'baseURL': 'http://127.0.0.1:11434/v1'}}]
+                if path == '/api/model/default':
+                    return {'providerID': 'ollama', 'modelID': adapter.MODEL}
+                raise AssertionError(path)
+
+        effective = defaults + config['agents']['lite']['permissions'] + suffix
+        adapter.verify_profile(Server(effective), config, read_only=True)
+        broadened = effective + [{'action': 'lite_propose', 'resource': '*', 'effect': 'allow'}]
+        with self.assertRaisesRegex(Blocked, '^opencode_effective_lite_agent_mismatch$'):
+            adapter.verify_profile(Server(broadened), config, read_only=True)
+
+    def test_candidate_read_only_profile_rejects_non_candidate_mode(self):
+        with self.assertRaisesRegex(Blocked, '^opencode_candidate_read_only_profile_unavailable$'):
+            adapter.session_profile({**self.request, 'channel': 'development'}, 'candidate_read_only')
+
     def test_rejects_wrong_backend_challenge_and_catalogue(self):
         challenge = 'a' * 32
         receipt = {'challenge': challenge, 'pid': 42, 'backend': str(self.backend),
@@ -53,6 +116,19 @@ class OpenCodeStartupTests(unittest.TestCase):
                 atomic_json(proof, {**receipt, key: value})
                 with self.assertRaisesRegex(Blocked, 'backend_or_catalogue_mismatch'):
                     adapter.verify_catalogue(self.workspace, challenge, self.request)
+
+    def test_retry_ledger_state_file_does_not_collide_with_json_catalogue(self):
+        challenge = 'a' * 32
+        receipts = self.workspace / 'receipts'
+        receipts.mkdir()
+        receipt = {'challenge': challenge, 'pid': 42, 'backend': str(self.backend),
+                   'backend_sha256': self.identity['backend_sha256'],
+                   'server': {'name': 'lite', 'version': '5.1.0'},
+                   'tools': sorted(adapter.TOOL_NAMES)}
+        atomic_json(receipts / '42.json', receipt)
+        (receipts / 'invalid-call-ledger.state').write_text('{"schema":1}', encoding='ascii')
+        self.assertEqual(adapter.verify_catalogue(receipts, challenge, self.request),
+                         ['lite_' + name for name in sorted(adapter.TOOL_NAMES)])
 
     def test_budget_includes_actual_history_tools_template_and_generation(self):
         request = {'messages': [{'role': 'system', 'content': 'local policy'},

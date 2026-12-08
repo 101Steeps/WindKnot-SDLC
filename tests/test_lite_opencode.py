@@ -17,6 +17,7 @@ import lite_mission as lite
 import lite_opencode as mcp
 import lite_opencode_consumer as consumer
 from lite_profiles import proposal as verify_proposal, task_prompt
+from windknot_store import Blocked
 
 
 def call(tool, **arguments):
@@ -581,17 +582,583 @@ class ConsumerRouting(unittest.TestCase):
         read.assert_called_once_with('https://github.com/team/first/issues/5')
         self.assertFalse(mcp.local.PROPOSALS.exists())
 
+    def test_discovery_tool_schema_tracks_operation_contract(self):
+        tools = mcp.reply('tools/list', {})['tools']
+        discover = next(tool for tool in tools if tool['name'] == 'discover')
+        schema = discover['inputSchema']
+        variants = schema['oneOf']
+        by_operation = {item['properties']['operation']['const']: item for item in variants}
+        self.assertEqual(set(by_operation), set(mcp.discovery.OPERATIONS))
+        for operation, (required, optional) in mcp.discovery.OPERATIONS.items():
+            with self.subTest(operation=operation):
+                variant = by_operation[operation]
+                self.assertEqual(set(variant['properties']), {'operation'} | required | optional)
+                self.assertEqual(variant['required'], ['operation', *sorted(required)])
+                self.assertFalse(variant['additionalProperties'])
+                self.assertIn('Required:', variant['description'])
+                self.assertIn('Optional:', variant['description'])
+        issue = by_operation['issue']
+        self.assertEqual(issue['oneOf'][0]['required'], ['issue_url'])
+        self.assertEqual(issue['oneOf'][1]['required'], ['repository_id', 'issue_number'])
+        self.assertEqual(discover['inputSchema']['properties']['line']['pattern'], '^[1-9][0-9]{0,4}$')
+        self.assertEqual(discover['inputSchema']['properties']['cursor']['pattern'],
+                         '^[0-9a-f]{24}:[0-9]{1,6}$')
+
+    def test_discovery_validation_errors_are_actionable_and_side_effect_free(self):
+        self.github_registry()
+        self.register_policy()
+        url = 'https://github.com/team/first/issues/5'
+        before = {path: path.read_bytes() for path in self.directory.rglob('*') if path.is_file()}
+        invalid = [
+            ({}, 'discover_missing_operation'),
+            ({'operation': 'unsupported'}, 'discover_unsupported_operation'),
+            ({'operation': 'scope', 'repository': 'one'}, 'discover_missing_argument_scope'),
+            ({'operation': 'source', 'repository': 'one', 'scope': 'value-scope'},
+             'discover_missing_argument_path'),
+            ({'operation': 'replay', 'issue_url': url}, 'discover_missing_argument_cursor'),
+            ({'operation': 'tree', 'repository': 'one', 'scope': 'value-scope', 'path': 'module.py'},
+             'discover_unsupported_argument'),
+            ({'operation': 'issue'}, 'discover_missing_issue_selector'),
+            ({'operation': 'issue', 'repository_id': 'one'}, 'discover_missing_argument_issue_number'),
+            ({'operation': 'issue', 'issue_number': 5}, 'discover_missing_argument_repository_id'),
+            ({'operation': 'issue', 'issue_url': url,
+              'repository_id': 'one', 'issue_number': 5}, 'discover_conflicting_issue_selector'),
+            ({'operation': 'issue', 'repository_id': 'one', 'issue_number': True},
+             'discover_invalid_argument_issue_number'),
+            ({'operation': 'scope', 'repository': [], 'scope': 'value-scope'},
+             'discover_invalid_argument_repository'),
+        ]
+        samples = {'issue_url': url, 'repository_id': 'one', 'issue_number': 5,
+                   'repository': 'one', 'scope': 'value-scope', 'path': 'module.py',
+                   'cursor': 'a' * 24 + ':1', 'requirement': 'Fix the admitted value'}
+        for operation, (required, _) in mcp.discovery.OPERATIONS.items():
+            for missing in required:
+                arguments = {'operation': operation}
+                arguments.update({name: samples[name] for name in required if name != missing})
+                invalid.append((arguments, 'discover_missing_argument_' + missing))
+        with patch.object(mcp.github, 'read_issue') as read:
+            for arguments, error in invalid:
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, '^' + error + '$'):
+                    call('discover', **arguments)
+            read.assert_not_called()
+        self.assertEqual(before, {path: path.read_bytes() for path in self.directory.rglob('*') if path.is_file()})
+        self.assertFalse(mcp.discovery.EVIDENCE.exists())
+        self.assertFalse(mcp.local.PROPOSALS.exists())
+        self.assertFalse(mcp.WORK.exists())
+
+    def retry_guard(self, challenge='a' * 32):
+        workspace = self.directory / 'retry-workspace'
+        temp = workspace / 'tmp'
+        receipts = workspace / ('mcp-retry-' + challenge[:8])
+        temp.mkdir(parents=True, exist_ok=True)
+        receipts.mkdir(parents=True, exist_ok=True)
+        with patch.dict(mcp.os.environ, {'TEMP': str(temp), 'TMP': str(temp)}):
+            return mcp.InvalidCallLedger(receipts, challenge)
+
+    def run_guarded_discovery(self, guard, arguments, operation):
+        properties = mcp.TOOLS['discover'][1]
+        return guard.execute(
+            'discover', arguments,
+            lambda: mcp.validate_discovery_arguments(properties, arguments), operation)
+
+    def run_guarded_mutation(self, guard, tool, arguments, operation, call_id='test-call'):
+        return guard.execute(tool, arguments, lambda: None, operation, call_id=call_id)
+
+    def test_invalid_call_ledger_bounds_equivalent_calls_and_keeps_values_private(self):
+        guard = self.retry_guard()
+        operation = unittest.mock.Mock(side_effect=AssertionError('dispatch forbidden'))
+        invalid = {'operation': 'issue', 'repository_id': 'private-repo', 'issue_number': True}
+        with self.assertRaisesRegex(ValueError, '^discover_invalid_argument_issue_number$'):
+            self.run_guarded_discovery(guard, invalid, operation)
+        normalized = {**invalid, 'issue_number': False}
+        self.assertEqual(guard.signature('discover', invalid),
+                         guard.signature('discover', normalized))
+        with self.assertRaisesRegex(ValueError,
+                                    '^blocked_repeated_invalid_call_discover_invalid_argument_issue_number$'):
+            self.run_guarded_discovery(guard, normalized, operation)
+        with self.assertRaisesRegex(ValueError,
+                                    '^blocked_repeated_invalid_call_discover_invalid_argument_issue_number$'):
+            self.run_guarded_discovery(guard, invalid, operation)
+        operation.assert_not_called()
+        summary = json.dumps(guard.summary(), sort_keys=True)
+        self.assertNotIn('private-repo', summary)
+        self.assertNotIn('private-repo', summary)
+        self.assertNotIn('bad-number', summary)
+        self.assertIn('discover_invalid_argument_issue_number', summary)
+        restarted = self.retry_guard()
+        with self.assertRaisesRegex(ValueError, '^blocked_repeated_invalid_call_'):
+            self.run_guarded_discovery(restarted, invalid, operation)
+
+    def test_invalid_call_ledger_distinguishes_capability_identity_and_allows_correction(self):
+        guard = self.retry_guard('b' * 32)
+        one = {'operation': 'issue', 'repository_id': 'repo-one'}
+        two = {'operation': 'issue', 'repository_id': 'repo-two'}
+        self.assertNotEqual(guard.signature('discover', one), guard.signature('discover', two))
+        self.assertEqual(guard.signature('discover', {'operation': 'issue', 'issue_number': 0}),
+                         guard.signature('discover', {'operation': 'issue', 'issue_number': -1}))
+        with self.assertRaisesRegex(ValueError, '^discover_missing_argument_issue_number$'):
+            self.run_guarded_discovery(guard, one, lambda: self.fail('bad args dispatched'))
+        corrected = {**one, 'issue_number': 5}
+        result = self.run_guarded_discovery(guard, corrected, lambda: {'status': 'success'})
+        self.assertEqual(result, {'status': 'success'})
+        self.assertEqual(guard.summary()['failed_total'], 1)
+
+    def test_invalid_call_ledger_caps_total_failures_and_rejects_tampering(self):
+        guard = self.retry_guard('c' * 32)
+        for index in range(5):
+            arguments = {'operation': f'unsupported-{index}'}
+            with self.assertRaisesRegex(ValueError, '^discover_unsupported_operation$'):
+                self.run_guarded_discovery(guard, arguments, lambda: self.fail('bad op dispatched'))
+        final = {'operation': 'issue', 'repository_id': 'repo-last'}
+        with self.assertRaisesRegex(ValueError, '^blocked_invalid_call_budget_exhausted_'):
+            self.run_guarded_discovery(guard, final, lambda: self.fail('bad args dispatched'))
+        self.assertEqual(guard.summary()['failed_total'], 6)
+        with self.assertRaisesRegex(ValueError, '^blocked_invalid_call_budget_exhausted_'):
+            self.run_guarded_discovery(guard, {'operation': 'scopes', 'repository': 'one'},
+                                       lambda: self.fail('exhausted guard dispatched'))
+        guard.path.write_text('{"tampered":true}', encoding='ascii')
+        with self.assertRaisesRegex(Blocked, '^retry_ledger_state_invalid$'):
+            guard._read()
+
+    def test_read_only_discovery_error_releases_reservation_and_allows_later_call(self):
+        guard = self.retry_guard('d' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        def fail_after_dispatch():
+            raise ValueError('unknown_repository')
+        with self.assertRaisesRegex(ValueError, '^unknown_repository$'):
+            self.run_guarded_discovery(guard, arguments, fail_after_dispatch)
+        self.assertEqual(guard.summary()['failed_total'], 1)
+        self.assertFalse(guard.summary()['uncertain'])
+        self.assertEqual(self.run_guarded_discovery(guard, arguments,
+                                                   lambda: {'status': 'success'}),
+                         {'status': 'success'})
+
+    def test_repeated_read_only_discovery_errors_consume_bounded_budget(self):
+        guard = self.retry_guard('8' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+
+        def unknown_repository():
+            raise ValueError('unknown_repository')
+
+        with self.assertRaisesRegex(ValueError, '^unknown_repository$'):
+            self.run_guarded_discovery(guard, arguments, unknown_repository)
+        first = guard.summary()
+        self.assertEqual(first['failed_total'], 1)
+        self.assertFalse(first['uncertain'])
+
+        scopes = {'operation': 'scopes', 'repository': 'one'}
+        self.assertEqual(self.run_guarded_discovery(
+            guard, scopes, lambda: {'status': 'success'}), {'status': 'success'})
+        self.assertFalse(guard.summary()['uncertain'])
+
+        with self.assertRaisesRegex(
+                ValueError, '^blocked_repeated_invalid_call_unknown_repository$'):
+            self.run_guarded_discovery(guard, arguments, unknown_repository)
+        self.assertEqual(guard.summary()['failed_total'], 2)
+        self.assertFalse(guard.summary()['uncertain'])
+
+        never_dispatch = unittest.mock.Mock(side_effect=AssertionError('exhausted call dispatched'))
+        with self.assertRaisesRegex(
+                ValueError, '^blocked_repeated_invalid_call_unknown_repository$'):
+            self.run_guarded_discovery(guard, arguments, never_dispatch)
+        never_dispatch.assert_not_called()
+
+    def test_distinct_read_only_discovery_errors_consume_launch_budget(self):
+        guard = self.retry_guard('9' * 32)
+        calls = unittest.mock.Mock(side_effect=ValueError('unknown_repository'))
+        for index in range(1, mcp.RETRY_LIMIT_PER_LAUNCH + 1):
+            arguments = {'operation': 'issue', 'issue_url': f'https://example.test/repo/{index}'}
+            expected = ('^blocked_invalid_call_budget_exhausted_unknown_repository$'
+                        if index == mcp.RETRY_LIMIT_PER_LAUNCH else '^unknown_repository$')
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, expected):
+                self.run_guarded_discovery(guard, arguments, calls)
+        self.assertEqual(calls.call_count, mcp.RETRY_LIMIT_PER_LAUNCH)
+        never_dispatch = unittest.mock.Mock(side_effect=AssertionError('exhausted call dispatched'))
+        with self.assertRaisesRegex(
+                ValueError, '^blocked_invalid_call_budget_exhausted_unknown_repository$'):
+            self.run_guarded_discovery(
+                guard, {'operation': 'issue', 'issue_url': 'https://example.test/repo/7'},
+                never_dispatch)
+        never_dispatch.assert_not_called()
+
+    def test_ordinary_runtime_discovery_error_releases_reservation_without_leaking_text(self):
+        guard = self.retry_guard('c' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        with self.assertRaisesRegex(ValueError, '^operation_unavailable$'):
+            self.run_guarded_discovery(
+                guard, arguments,
+                lambda: (_ for _ in ()).throw(RuntimeError('private backend diagnostic')))
+        summary = guard.summary()
+        self.assertFalse(summary['uncertain'])
+        self.assertEqual(summary['pending_count'], 0)
+        self.assertEqual(summary['failed_total'], 0)
+        self.assertEqual(self.run_guarded_discovery(guard, arguments,
+                                                   lambda: {'status': 'success'}),
+                         {'status': 'success'})
+        self.assertNotIn('private backend diagnostic', json.dumps(summary))
+
+    def test_transient_discovery_failures_do_not_consume_invalid_call_budget(self):
+        guard = self.retry_guard('e' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        errors = (ValueError('discovery_unavailable'),
+                  Blocked('discovery_evidence_busy_retry'),
+                  ValueError('github_issue_unavailable'),
+                  ValueError('github_issue_rate_limited'), OSError('private network detail'))
+        calls = unittest.mock.Mock(side_effect=[*errors, {'status': 'success'}])
+        expected = ('discovery_unavailable', 'discovery_evidence_busy_retry',
+                    'github_issue_unavailable', 'github_issue_rate_limited',
+                    'operation_unavailable')
+        for reason in expected:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, '^' + reason + '$'):
+                self.run_guarded_discovery(guard, arguments, calls)
+            summary = guard.summary()
+            self.assertFalse(summary['uncertain'])
+            self.assertEqual(summary['pending_count'], 0)
+            self.assertEqual(summary['failed_total'], 0)
+        self.assertEqual(self.run_guarded_discovery(guard, arguments, calls), {'status': 'success'})
+        self.assertEqual(calls.call_count, 6)
+
+    def test_explicit_or_unclassified_value_error_consumes_budget_after_safe_sanitization(self):
+        failures = ((ValueError('operation_unavailable'), 'operation_unavailable'),
+                    (ValueError('private backend failure'), 'operation_unavailable'),
+                    (ValueError('github_issue_access_denied'), 'github_issue_access_denied'))
+        for index, (error, reason) in enumerate(failures, start=1):
+            guard = self.retry_guard(str(index) * 32)
+            arguments = {'operation': 'issue', 'issue_url': f'https://example.test/repo/{index}'}
+            with self.subTest(index=index), self.assertRaisesRegex(
+                    ValueError, '^' + reason + '$'):
+                self.run_guarded_discovery(
+                    guard, arguments, lambda error=error: (_ for _ in ()).throw(error))
+            summary = guard.summary()
+            self.assertEqual(summary['failed_total'], 1)
+            self.assertFalse(summary['uncertain'])
+            self.assertNotIn('private backend failure', json.dumps(summary))
+
+    def test_discovery_failure_budget_persistence_error_fails_closed(self):
+        guard = self.retry_guard('f' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        original = mcp.store_atomic_json
+        writes = 0
+
+        def fail_failure_write(path, value):
+            nonlocal writes
+            writes += 1
+            if writes == 2:
+                raise OSError('private ledger storage failure')
+            return original(path, value)
+
+        with patch.object(mcp, 'store_atomic_json', side_effect=fail_failure_write):
+            with self.assertRaisesRegex(ValueError, '^retry_ledger_unavailable$'):
+                self.run_guarded_discovery(
+                    guard, arguments, lambda: (_ for _ in ()).throw(ValueError('unknown_repository')))
+        self.assertEqual(writes, 2)
+        summary = guard.summary()
+        self.assertTrue(summary['uncertain'])
+        self.assertEqual(summary['pending_count'], 0)
+        self.assertEqual(summary['failed_total'], 0)
+        never_dispatch = unittest.mock.Mock(side_effect=AssertionError('blocked call dispatched'))
+        with self.assertRaisesRegex(ValueError, '^retry_ledger_unavailable$'):
+            self.run_guarded_discovery(guard, arguments, never_dispatch)
+        never_dispatch.assert_not_called()
+
+    def test_post_dispatch_mutation_error_remains_fail_closed(self):
+        guard = self.retry_guard('a' * 32)
+        arguments = {'proposal': 'proposal-one'}
+        with self.assertRaisesRegex(ValueError, '^mutation_result_unknown$'):
+            self.run_guarded_mutation(guard, 'progress', arguments,
+                                      lambda: (_ for _ in ()).throw(ValueError('mutation_result_unknown')))
+        self.assertTrue(guard.summary()['uncertain'])
+        with self.assertRaisesRegex(ValueError, '^tool_outcome_unknown$'):
+            self.run_guarded_mutation(guard, 'progress', arguments,
+                                      lambda: self.fail('mutation replayed'))
+
+    def test_unclassified_mutation_exception_remains_pending_and_fails_closed(self):
+        guard = self.retry_guard('b' * 32)
+        arguments = {'proposal': 'proposal-one'}
+        with self.assertRaisesRegex(RuntimeError, 'private mutation error'):
+            self.run_guarded_mutation(
+                guard, 'progress', arguments,
+                lambda: (_ for _ in ()).throw(RuntimeError('private mutation error')))
+        self.assertEqual(guard.summary()['pending_count'], 0)
+        self.assertTrue(guard.summary()['uncertain'])
+        with self.assertRaisesRegex(ValueError, '^tool_outcome_unknown$'):
+            self.run_guarded_mutation(guard, 'progress', arguments,
+                                      lambda: self.fail('mutation replayed'))
+
+    def test_unknown_discovery_argument_name_is_not_exposed_in_diagnostic(self):
+        guard = self.retry_guard('e' * 32)
+        secret_name = 'owner_private_unexpected_field'
+        arguments = {'operation': 'issue', secret_name: 'do-not-report'}
+        with self.assertRaisesRegex(ValueError, '^discover_unsupported_argument$'):
+            self.run_guarded_discovery(guard, arguments, lambda: self.fail('bad args dispatched'))
+        diagnostics = json.dumps(guard.summary(), sort_keys=True)
+        self.assertNotIn(secret_name, diagnostics)
+        self.assertNotIn('do-not-report', diagnostics)
+
+    def test_valid_post_dispatch_rejection_is_not_an_invalid_call(self):
+        guard = self.retry_guard('7' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        result = self.run_guarded_discovery(guard, arguments,
+                                            lambda: {'status': 'rejected', 'reason': 'not_admitted'})
+        self.assertEqual(result['status'], 'rejected')
+        state = guard._read()
+        self.assertEqual(state['failed_total'], 0)
+        self.assertEqual(len(state['completed']), 0)
+
+    def test_parallel_equivalent_valid_call_does_not_dispatch_twice(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        guard = self.retry_guard('8' * 32)
+        arguments = {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'}
+        entered, release = Event(), Event()
+        dispatched = []
+
+        def operation():
+            dispatched.append(1)
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return {'status': 'success'}
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(self.run_guarded_discovery, guard, arguments, operation)
+            self.assertTrue(entered.wait(2))
+            with self.assertRaisesRegex(ValueError, '^retry_attempt_in_progress$'):
+                self.run_guarded_discovery(guard, arguments,
+                                           lambda: self.fail('parallel duplicate dispatched'))
+            release.set()
+            self.assertEqual(first.result(timeout=2), {'status': 'success'})
+        self.assertEqual(dispatched, [1])
+        self.assertEqual(self.run_guarded_discovery(guard, arguments,
+                                                    lambda: {'status': 'success'}),
+                         {'status': 'success'})
+
+    def test_invalid_call_ledger_fails_closed_on_pending_or_unacknowledged_completion(self):
+        arguments = {'proposal': 'proposal-one'}
+        for challenge, stage in [('1' * 32, 'pending'), ('2' * 32, 'completed')]:
+            with self.subTest(stage=stage):
+                guard = self.retry_guard(challenge)
+                signature = guard.dispatch_signature('progress', arguments, call_id='request-1')
+                guard._reserve(signature, mutating=True)
+                if stage == 'completed':
+                    guard._complete(signature)
+                restarted = self.retry_guard(challenge)
+                expected = ('tool_outcome_unknown' if stage == 'pending'
+                            else 'duplicate_mutation_already_completed_check_status')
+                with self.assertRaisesRegex(ValueError, '^' + expected + '$'):
+                    self.run_guarded_mutation(
+                        restarted, 'progress', arguments,
+                        lambda: self.fail('uncertain call replayed'), call_id='request-1')
+                summary = restarted.summary()
+                self.assertEqual(summary['uncertain'], stage == 'pending')
+                if stage == 'pending':
+                    self.assertEqual(summary['terminal_reason'], 'tool_outcome_unknown')
+
+    def test_mcp_response_flush_does_not_clear_completion_replay_guard(self):
+        guard = self.retry_guard('3' * 32)
+        arguments = {'proposal': 'proposal-one'}
+        transitions = []
+
+        def progress(proposal):
+            transitions.append(proposal)
+            return {'state': 'started' if len(transitions) == 1 else 'resumed'}
+
+        tool = ('Start or resume test workflow.', {'proposal': mcp.ID_ARG}, progress)
+        with patch.dict(mcp.TOOLS, {'progress': tool}):
+            response = mcp.reply('tools/call', {'name': 'progress', 'arguments': arguments},
+                                 guard, call_id='request-1')
+            self.assertEqual(json.loads(response['content'][0]['text']), {'state': 'started'})
+            with self.assertRaisesRegex(
+                    ValueError, '^duplicate_mutation_already_completed_check_status$'):
+                mcp.reply('tools/call', {'name': 'progress', 'arguments': arguments},
+                          guard, call_id='request-1')
+            resumed = mcp.reply('tools/call', {'name': 'progress', 'arguments': arguments},
+                                guard, call_id='request-2')
+            self.assertEqual(json.loads(resumed['content'][0]['text']), {'state': 'resumed'})
+        self.assertEqual(transitions, ['proposal-one', 'proposal-one'])
+        restarted = self.retry_guard('3' * 32)
+        with patch.dict(mcp.TOOLS, {'progress': tool}):
+            with self.assertRaisesRegex(
+                    ValueError, '^duplicate_mutation_already_completed_check_status$'):
+                mcp.reply('tools/call', {'name': 'progress', 'arguments': arguments},
+                          restarted, call_id='request-1')
+            self.assertEqual(json.loads(mcp.reply(
+                'tools/call', {'name': 'progress', 'arguments': arguments},
+                restarted, call_id='request-3')['content'][0]['text']), {'state': 'resumed'})
+
+    def test_invalid_mutation_request_ids_are_accounted_equivalently(self):
+        guard = self.retry_guard('4' * 32)
+        arguments = {'proposal': 'proposal-one'}
+        operation = unittest.mock.Mock(side_effect=AssertionError('invalid id dispatched'))
+        invalid_ids = (None, 'x' * 129)
+        expected = ('mutation_request_id_required',
+                    'blocked_repeated_invalid_call_mutation_request_id_required')
+        for call_id, reason in zip(invalid_ids, expected):
+            with self.subTest(call_id_type=type(call_id).__name__), self.assertRaisesRegex(
+                    ValueError, '^' + reason + '$'):
+                guard.execute('progress', arguments, lambda: None, operation, call_id=call_id)
+        operation.assert_not_called()
+        self.assertEqual(guard._read()['failed_total'], 2)
+
+    def test_mcp_malformed_params_and_blocked_errors_have_safe_diagnostics(self):
+        import json
+        from types import SimpleNamespace
+
+        guard = self.retry_guard('5' * 32)
+        request = json.dumps({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call',
+                              'params': []}).encode() + b'\n'
+        output = StringIO()
+        with patch.object(mcp.sys, 'stdin', SimpleNamespace(buffer=BytesIO(request))), \
+                patch.object(mcp.sys, 'stdout', output), \
+                patch.dict(mcp.os.environ, {'LITE_STARTUP_CHALLENGE': '5' * 32,
+                                           'LITE_STARTUP_RECEIPTS': str(guard.directory)}), \
+                patch.object(mcp.InvalidCallLedger, 'from_environment', return_value=guard), \
+                patch.object(mcp.os, 'chdir'):
+            mcp.serve()
+        response = json.loads(output.getvalue())
+        self.assertEqual(response['error']['message'], 'invalid_tool_params')
+
+        null_guard = self.retry_guard('b' * 32)
+        malformed = json.dumps({'jsonrpc': '2.0', 'id': None, 'method': 'tools/call',
+                                'params': []}).encode() + b'\n'
+        output = StringIO()
+        with patch.object(mcp.sys, 'stdin', SimpleNamespace(buffer=BytesIO(malformed * 2))), \
+                patch.object(mcp.sys, 'stdout', output), \
+                patch.dict(mcp.os.environ, {'LITE_STARTUP_CHALLENGE': 'b' * 32,
+                                           'LITE_STARTUP_RECEIPTS': str(null_guard.directory)}), \
+                patch.object(mcp.InvalidCallLedger, 'from_environment', return_value=null_guard), \
+                patch.object(mcp.os, 'chdir'):
+            mcp.serve()
+        responses = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([item['error']['message'] for item in responses], [
+            'invalid_tool_params',
+            'blocked_repeated_invalid_call_invalid_tool_params',
+        ])
+        self.assertEqual(null_guard._read()['failed_total'], 2)
+
+        request = json.dumps({'jsonrpc': '2.0', 'id': 8, 'method': 'tools/call',
+                              'params': {'name': 'status', 'arguments': {}}}).encode() + b'\n'
+        output = StringIO()
+        with patch.object(mcp.sys, 'stdin', SimpleNamespace(buffer=BytesIO(request))), \
+                patch.object(mcp.sys, 'stdout', output), \
+                patch.dict(mcp.os.environ, {'LITE_STARTUP_CHALLENGE': '5' * 32,
+                                           'LITE_STARTUP_RECEIPTS': str(guard.directory)}), \
+                patch.object(mcp.InvalidCallLedger, 'from_environment', return_value=guard), \
+                patch.object(mcp, 'reply', side_effect=Blocked('specific_denial')), \
+                patch.object(mcp.os, 'chdir'):
+            mcp.serve()
+        response = json.loads(output.getvalue())
+        self.assertEqual(response['result']['content'][0]['text'], 'specific_denial')
+
+        delivery_guard = self.retry_guard('6' * 32)
+        request = json.dumps({'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call',
+                              'params': {'name': 'progress',
+                                         'arguments': {'proposal': 'proposal-one'}}}).encode() + b'\n'
+        output = StringIO()
+
+        def completed_reply(method, params, active_guard, call_id):
+            signature = active_guard.dispatch_signature(params['name'], params['arguments'], call_id)
+            active_guard._reserve(signature, mutating=True)
+            active_guard._complete(signature)
+            active_guard.last_completed_signature = signature
+            return {'content': [{'type': 'text', 'text': '{}'}]}
+
+        with patch.object(mcp.sys, 'stdin', SimpleNamespace(buffer=BytesIO(request))), \
+                patch.object(mcp.sys, 'stdout', output), \
+                patch.dict(mcp.os.environ, {'LITE_STARTUP_CHALLENGE': '6' * 32,
+                                           'LITE_STARTUP_RECEIPTS': str(delivery_guard.directory)}), \
+                patch.object(mcp.InvalidCallLedger, 'from_environment', return_value=delivery_guard), \
+                patch.object(mcp, 'reply', side_effect=completed_reply), \
+                patch.object(mcp.os, 'chdir'):
+            mcp.serve()
+        self.assertEqual(json.loads(output.getvalue())['result']['content'][0]['text'], '{}')
+        self.assertEqual(len(delivery_guard._read()['completed']), 1)
+        signature = delivery_guard.last_completed_signature
+        self.assertEqual(signature, delivery_guard.dispatch_signature(
+            'progress', {'proposal': 'proposal-one'}, call_id=9))
+        restarted = self.retry_guard('6' * 32)
+        with self.assertRaisesRegex(ValueError,
+                                    '^duplicate_mutation_already_completed_check_status$'):
+            self.run_guarded_mutation(restarted, 'progress', {'proposal': 'proposal-one'},
+                                      lambda: self.fail('unacked response replayed'), call_id=9)
+        self.assertEqual(self.run_guarded_mutation(
+            restarted, 'progress', {'proposal': 'proposal-one'},
+            lambda: {'status': 'resumed'}, call_id=10), {'status': 'resumed'})
+
+    def test_invalid_call_ledger_bounds_unacknowledged_successes(self):
+        guard = self.retry_guard('9' * 32)
+        for index in range(mcp.RETRY_MAX_COMPLETED_MUTATIONS):
+            signature = guard.dispatch_signature('progress', {'proposal': f'proposal-{index}'},
+                                                 call_id=index + 1)
+            guard._reserve(signature, mutating=True)
+            guard._complete(signature)
+        self.assertEqual(len(guard._read()['completed']), mcp.RETRY_MAX_COMPLETED_MUTATIONS)
+        operation = unittest.mock.Mock(side_effect=AssertionError('cap must block dispatch'))
+        with self.assertRaisesRegex(ValueError, '^retry_call_reservation_capacity_exhausted$'):
+            self.run_guarded_mutation(guard, 'progress', {'proposal': 'proposal-over-cap'},
+                                      operation)
+        operation.assert_not_called()
+        read = self.run_guarded_discovery(
+            guard, {'operation': 'issue', 'issue_url': 'https://example.test/repo/1'},
+            lambda: {'status': 'success'})
+        self.assertEqual(read['status'], 'success')
+
+    def test_mutation_classification_preserves_read_only_proposals_and_escalation(self):
+        self.assertTrue(mcp.is_mutating_call('progress', {'proposal': 'p'}))
+        self.assertTrue(mcp.is_mutating_call('propose', {'repository': 'r', 'scope': 's',
+                                                        'requirement': 'implement'}))
+        self.assertTrue(mcp.is_mutating_call('propose', {'issue_url': 'https://example.test/1',
+                                                        'intent': 'implement'}))
+        self.assertFalse(mcp.is_mutating_call('propose', {'issue_url': 'https://example.test/1',
+                                                         'intent': 'preview'}))
+        self.assertFalse(mcp.is_mutating_call('propose', {'repository': 'r', 'task': 't'}))
+        self.assertFalse(mcp.is_mutating_call('prepare_escalation', {'mission': 'p'}))
+
+        guard = self.retry_guard('a' * 32)
+        for _ in range(2):
+            guard.execute('propose', {'issue_url': 'https://example.test/1', 'intent': 'preview'},
+                          lambda: None, lambda: {'preview_only': True})
+            guard.execute('prepare_escalation', {'mission': 'p'}, lambda: None,
+                          lambda: {'dispatch': False})
+        self.assertEqual(guard._read()['completed'], [])
+
+    def test_invalid_call_ledger_serializes_parallel_invalid_calls_and_fails_on_write_error(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        guard = self.retry_guard('e' * 32)
+        arguments = {'operation': 'issue'}
+        def invoke(_):
+            try:
+                self.run_guarded_discovery(guard, arguments,
+                                           lambda: self.fail('invalid args dispatched'))
+            except ValueError as error:
+                return str(error)
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            results = list(workers.map(invoke, range(8)))
+        self.assertEqual(sum(result == 'discover_missing_issue_selector' for result in results), 1)
+        self.assertEqual(sum(result.startswith('blocked_repeated_invalid_call_') for result in results), 7)
+        self.assertEqual(guard.summary()['failed_total'], 2)
+
+        other = self.retry_guard('f' * 32)
+        invalid = {'operation': 'issue'}
+        with patch.object(mcp, 'store_atomic_json', side_effect=OSError('no disk')):
+            with self.assertRaisesRegex(Blocked, '^retry_ledger_write_failed$'):
+                self.run_guarded_discovery(other, invalid, lambda: self.fail('write failure dispatched'))
+        with self.assertRaisesRegex(ValueError, '^retry_ledger_write_failed$'):
+            self.run_guarded_discovery(other, {'operation': 'scopes', 'repository': 'one'},
+                                       lambda: self.fail('failed ledger dispatched'))
+
     def test_issue_discovery_rejects_bad_selectors_before_fetch(self):
         self.github_registry()
         invalid = [
-            ({'repository_id': 'one'}, 'invalid_issue_selector'),
-            ({'issue_number': 5}, 'invalid_issue_selector'),
+            ({'repository_id': 'one'}, 'discover_missing_argument_issue_number'),
+            ({'issue_number': 5}, 'discover_missing_argument_repository_id'),
             ({'issue_url': 'https://github.com/team/first/issues/5',
-              'repository_id': 'one', 'issue_number': 5}, 'invalid_issue_selector'),
-            ({'repository_id': 'one', 'issue_number': 0}, 'invalid_tool_arguments'),
-            ({'repository_id': 'one', 'issue_number': -1}, 'invalid_tool_arguments'),
-            ({'repository_id': 'one', 'issue_number': True}, 'invalid_tool_arguments'),
-            ({'repository_id': 'one', 'issue_number': '5'}, 'invalid_tool_arguments'),
+              'repository_id': 'one', 'issue_number': 5}, 'discover_conflicting_issue_selector'),
+            ({'repository_id': 'one', 'issue_number': 0}, 'discover_invalid_argument_issue_number'),
+            ({'repository_id': 'one', 'issue_number': -1}, 'discover_invalid_argument_issue_number'),
+            ({'repository_id': 'one', 'issue_number': True}, 'discover_invalid_argument_issue_number'),
+            ({'repository_id': 'one', 'issue_number': '5'}, 'discover_invalid_argument_issue_number'),
             ({'repository_id': 'missing', 'issue_number': 5}, 'unknown_repository'),
         ]
         with redirect_stderr(StringIO()), patch.object(mcp.github, 'read_issue') as read:
@@ -741,7 +1308,7 @@ class ConsumerRouting(unittest.TestCase):
                          '../two/module.py', '.git/config', 'a\\module.py', 'C:/module.py', 'module.py:stream'):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     call('discover', operation='source', path=name, **route)
-            with self.assertRaisesRegex(ValueError, 'invalid_discovery_arguments'):
+            with self.assertRaisesRegex(ValueError, '^discover_unsupported_argument$'):
                 call('discover', operation='tree', path='module.py', **route)
 
     def test_discovery_pages_explicitly_and_requires_same_content(self):
@@ -785,7 +1352,84 @@ class ConsumerRouting(unittest.TestCase):
             route = {'repository': 'one', 'scope': 'value-scope'}
             tree = call('discover', operation='tree', **route)['entries']
             self.assertEqual(tree[-1]['availability'], 'occupied')
-            self.assertEqual(call('discover', operation='validate', **route)['reason'], 'stale_base')
+            self.assertEqual(tree[-1]['diagnostic'], {
+                'expected': 'absent', 'observed': 'occupied', 'kind': 'regular_file',
+                'next_action': 'owner_resolve_occupied_path'})
+            validation = call('discover', operation='validate', **route)
+            self.assertEqual(validation['reason'], 'stale_base')
+            self.assertEqual(validation['diagnostic'], {
+                'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+                'kind': 'regular_file', 'next_action': 'owner_resolve_occupied_path'})
+
+    def test_occupied_planned_path_rejection_is_actionable_and_never_dispatches(self):
+        self.register_policy()
+        root = self.directory / 'one'
+        target = root / 'tests/test_value.py'
+        secret = 'private fixture contents never appear in diagnostics'
+        target.write_text(secret, encoding='utf-8')
+        before = target.read_bytes()
+        with patch.object(lite, 'run') as run:
+            denial = self.local_preview()
+        run.assert_not_called()
+        diagnostic = {'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+                      'kind': 'regular_file', 'next_action': 'owner_resolve_occupied_path'}
+        self.assertEqual(denial['status'], 'rejected')
+        self.assertEqual(denial['reason'], 'stale_base')
+        self.assertEqual(denial['diagnostic'], diagnostic)
+        self.assertEqual(mcp.local.load(denial['id'])['diagnostic'], diagnostic)
+        self.assertFalse(lite.STORE.exists())
+        self.assertFalse(consumer.WORK.exists())
+        self.assertEqual(target.read_bytes(), before)
+        rendered = json.dumps(denial, sort_keys=True)
+        self.assertNotIn(secret, rendered)
+        self.assertNotIn(str(root), rendered)
+
+    def test_occupied_creation_diagnostic_uses_fixed_lstat_kinds(self):
+        self.register_policy()
+        root = self.directory / 'one'
+        expected = root / 'tests/test_value.py'
+        cases = [('casefold file', root / 'tests/Test_Value.py', 'regular_file'),
+                 ('directory', expected, 'directory')]
+        for name, path, kind in cases:
+            with self.subTest(name=name):
+                for existing in (expected, root / 'tests/Test_Value.py'):
+                    if existing.is_dir() and not existing.is_symlink():
+                        existing.rmdir()
+                    elif existing.exists() or existing.is_symlink():
+                        existing.unlink()
+                if kind == 'directory':
+                    path.mkdir()
+                else:
+                    path.write_text('private marker', encoding='utf-8')
+                with patch.object(lite, 'run') as run, redirect_stderr(StringIO()):
+                    result = call('discover', operation='validate', repository='one',
+                                  scope='value-scope')
+                run.assert_not_called()
+                self.assertEqual(result['reason'], 'stale_base')
+                self.assertEqual(result['diagnostic'], {
+                    'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+                    'kind': kind, 'next_action': 'owner_resolve_occupied_path'})
+                self.assertNotIn('private marker', json.dumps(result))
+
+    def test_occupied_symlink_diagnostic_does_not_follow_target(self):
+        self.register_policy()
+        root = self.directory / 'one'
+        target = root / 'tests/test_value.py'
+        secret = self.directory / 'outside-secret.txt'
+        secret.write_text('do not disclose or follow', encoding='utf-8')
+        try:
+            target.symlink_to(secret)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest('symlink fixture unavailable: ' + type(error).__name__)
+        with patch.object(lite, 'run') as run, redirect_stderr(StringIO()):
+            result = call('discover', operation='validate', repository='one', scope='value-scope')
+        run.assert_not_called()
+        self.assertEqual(result['reason'], 'stale_base')
+        self.assertEqual(result['diagnostic'], {
+            'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+            'kind': 'link', 'next_action': 'owner_resolve_occupied_path'})
+        self.assertNotIn('outside-secret', json.dumps(result))
+        self.assertNotIn('do not disclose', json.dumps(result))
 
     def test_github_resolves_two_repositories_and_reuses_existing_proposal(self):
         fetch = self.github_registry()
@@ -901,11 +1545,36 @@ class GitHubRetrieval(unittest.TestCase):
     def test_reports_unavailable_oversized_and_redirected_issues(self):
         with patch.object(mcp.github, 'build_opener') as opener:
             open_request = opener.return_value.open
-            for code, result in [(404, 'not_found_or_inaccessible'), (403, 'access_denied_or_rate_limited'),
-                                 (302, 'redirect_not_allowed'), (503, 'unavailable')]:
-                open_request.side_effect = HTTPError(self.URL, code, None, {}, BytesIO())
+            for code, result, headers, body in [
+                (404, 'not_found_or_inaccessible', {}, b''),
+                (403, 'access_denied', {}, consumer.encode(
+                    {'message': 'Resource not accessible by integration'})),
+                (429, 'rate_limited', {}, b''),
+                (302, 'redirect_not_allowed', {}, b''),
+                (503, 'unavailable', {}, b''),
+            ]:
+                open_request.side_effect = HTTPError(self.URL, code, None, headers, BytesIO(body))
                 with self.assertRaisesRegex(ValueError, result):
                     mcp.github.fetch_issue(self.URL)
+            for body in (b'', b'{', b'\xff', consumer.encode({'status': 'forbidden'})):
+                open_request.side_effect = HTTPError(self.URL, 403, None, {}, BytesIO(body))
+                with self.subTest(body_length=len(body)), self.assertRaisesRegex(
+                        ValueError, '^github_issue_unavailable$'):
+                    mcp.github.fetch_issue(self.URL)
+            for headers in ({'X-RateLimit-Remaining': '0'}, {'Retry-After': '60'}):
+                open_request.side_effect = HTTPError(self.URL, 403, None, headers, BytesIO())
+                with self.subTest(headers=tuple(headers)), self.assertRaisesRegex(
+                        ValueError, '^github_issue_rate_limited$'):
+                    mcp.github.fetch_issue(self.URL)
+            secondary = {'message': 'You have exceeded a secondary rate limit. Please wait.'}
+            open_request.side_effect = HTTPError(
+                self.URL, 403, None, {}, BytesIO(consumer.encode(secondary)))
+            with self.assertRaisesRegex(ValueError, '^github_issue_rate_limited$'):
+                mcp.github.fetch_issue(self.URL)
+            open_request.side_effect = HTTPError(
+                self.URL, 403, None, {}, BytesIO(b'x' * (mcp.github.MAX_ERROR_RESPONSE + 1)))
+            with self.assertRaisesRegex(ValueError, '^github_issue_unavailable$'):
+                mcp.github.fetch_issue(self.URL)
             open_request.side_effect = URLError('private detail')
             with self.assertRaisesRegex(ValueError, '^github_issue_unavailable$'):
                 mcp.github.fetch_issue(self.URL)

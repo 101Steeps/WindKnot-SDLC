@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import re
@@ -14,12 +15,15 @@ from uuid import uuid4
 
 from lite_mission import MODEL as ENGINEERING_MODEL, Ollama, strict_json
 from windknot_store import (BACKEND, COMMIT, CONFIG, SCHEMA, SHA256, Blocked, Store, atomic_json,
-                            digest, local_changes, lock, plain, read_json, require_candidate)
+                            digest, encode, local_changes, lock, plain, read_json, require_candidate)
 
 
 OPENCODE = '2.4.2'
 AGENT = 'lite'
 MODEL = 'ollama/qwen3.5:4b'
+READ_ONLY_PROFILE_SHA256 = '091b7dcf829f56b2e5cd538989760fdd8c9a185a403cad5f8371f3e09933cb46'
+READ_ONLY_TOOLS = ('lite_discover', 'lite_requirements', 'lite_status', 'lite_telemetry')
+READ_ONLY_DENIED_TOOLS = ('lite_prepare_escalation', 'lite_progress', 'lite_propose')
 CHANNELS = ('stable', 'candidate', 'development')
 REQUIRED_GATES = {'security', 'provenance', 'independent_review'}
 CHECK_ID = re.compile(r'[a-z][a-z0-9_-]{0,63}')
@@ -117,7 +121,7 @@ def check_ollama():
         raise Blocked('local_ollama_unavailable') from error
 
 
-def expected_startup(identity, source):
+def expected_startup(identity, source, profile_mode='production'):
     config = strict_json((source / CONFIG).read_text(encoding='utf-8'))
     tools = sorted(rule['resource'].removesuffix(':*') for rule in config['policies']
                    if rule['action'] == 'tool.use' and rule['effect'] == 'allow')
@@ -126,9 +130,17 @@ def expected_startup(identity, source):
             or not tools or any(not tool.startswith('lite_') for tool in tools)
             or len(tools) != len(set(tools))):
         raise Blocked('runtime_profile_invalid')
-    return {'identity': identity, 'backend_path': str(source / BACKEND), 'agent': AGENT,
-            'model': MODEL, 'opencode_version': OPENCODE, 'tools': tools,
-            'provider': 'ollama', 'local_only': True, 'mcp_connected': True}
+    expected = {'identity': identity, 'backend_path': str(source / BACKEND), 'agent': AGENT,
+                'model': MODEL, 'opencode_version': OPENCODE, 'tools': tools,
+                'provider': 'ollama', 'local_only': True, 'mcp_connected': True}
+    if profile_mode == 'candidate_read_only':
+        expected['profile'] = {'mode': profile_mode,
+                               'permissions_sha256': READ_ONLY_PROFILE_SHA256,
+                               'allowed_tools': list(READ_ONLY_TOOLS),
+                               'denied_tools': list(READ_ONLY_DENIED_TOOLS)}
+    elif profile_mode != 'production':
+        raise Blocked('opencode_candidate_read_only_profile_unavailable')
+    return expected
 
 
 def evidence(receipt, identity, policy, policy_sha):
@@ -176,6 +188,145 @@ class Runtime:
         except OSError:
             print('WindKnot event log unavailable.', file=sys.stderr)
 
+    def event_required(self, event, **fields):
+        """Persist mandatory audit evidence or fail the lifecycle closed."""
+        now = datetime.now(timezone.utc).isoformat(timespec='microseconds')
+        directory = self.home / 'events'
+        try:
+            plain(self.home, stat.S_ISDIR)
+            directory.mkdir(exist_ok=True)
+            plain(directory, stat.S_ISDIR)
+            payload = {'time': now, 'event': event, **fields}
+            if len(encode(payload)) > 16384:
+                raise Blocked('runtime_event_size_invalid')
+            for _ in range(3):
+                path = directory / (now.replace(':', '-') + '-' + uuid4().hex + '.json')
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    break
+            else:
+                raise Blocked('runtime_event_path_collision')
+            atomic_json(path, payload)
+            plain(path, stat.S_ISREG)
+        except Blocked as error:
+            raise Blocked(str(error) if str(error).isidentifier()
+                          else 'runtime_event_log_unavailable') from None
+        except (OSError, ValueError, TypeError):
+            raise Blocked('runtime_event_log_unavailable') from None
+
+    @staticmethod
+    def retry_summary(run):
+        server = getattr(run, '__self__', None)
+        env = getattr(server, 'env', None)
+        if not isinstance(env, dict):
+            raise Blocked('retry_summary_session_unavailable')
+        challenge = env.get('LITE_STARTUP_CHALLENGE')
+        receipts = env.get('LITE_STARTUP_RECEIPTS')
+        if (not isinstance(challenge, str) or not re.fullmatch(r'[a-f0-9]{32}', challenge)
+                or not isinstance(receipts, str)):
+            raise Blocked('retry_summary_session_unavailable')
+        try:
+            temp = Path(env['TEMP']).resolve(strict=True)
+            temporary = Path(env['TMP']).resolve(strict=True)
+            directory = Path(receipts).resolve(strict=True)
+            plain(temp, stat.S_ISDIR)
+            plain(directory, stat.S_ISDIR)
+            if (temp != temporary or temp.name != 'tmp' or directory.parent != temp.parent
+                    or not directory.name.startswith('mcp-')):
+                raise Blocked('retry_summary_session_path_invalid')
+            path = directory / 'invalid-call-ledger.state'
+            plain(path, stat.S_ISREG)
+            if path.stat().st_size > 8192:
+                raise Blocked('retry_summary_size_invalid')
+            ledger = read_json(path)
+        except Blocked:
+            raise
+        except (KeyError, OSError, ValueError, TypeError, RecursionError):
+            raise Blocked('retry_summary_unavailable') from None
+        launch_id = digest(bytes.fromhex(challenge))
+        if (not isinstance(ledger, dict)
+                or ledger.keys() != {'schema', 'challenge_sha256', 'failed_total', 'uncertain',
+                                    'uncertain_reason', 'terminal_reason', 'entries', 'pending',
+                                    'completed'}
+                or ledger.get('schema') != 1 or ledger.get('challenge_sha256') != launch_id
+                or type(ledger.get('failed_total')) is not int
+                or not 0 <= ledger['failed_total'] <= 6
+                or type(ledger.get('uncertain')) is not bool
+                or not isinstance(ledger.get('entries'), list)
+                or len(ledger['entries']) > 6
+                or not isinstance(ledger.get('pending'), list)
+                or len(ledger['pending']) > 64
+                or not isinstance(ledger.get('completed'), list)
+                or len(ledger['completed']) > 64
+                or len(ledger['pending']) + len(ledger['completed']) > 64):
+            raise Blocked('retry_summary_state_invalid')
+        total = 0
+        signatures = set()
+        for item in ledger['entries']:
+            if (not isinstance(item, dict)
+                    or item.keys() != {'signature', 'reason', 'occurrences'}
+                    or not isinstance(item.get('signature'), str)
+                    or not re.fullmatch(r'[a-f0-9]{64}', item['signature'])
+                    or item['signature'] in signatures
+                    or not isinstance(item.get('reason'), str)
+                    or not item['reason'].isidentifier()
+                    or type(item.get('occurrences')) is not int
+                    or not 1 <= item['occurrences'] <= 2):
+                raise Blocked('retry_summary_state_invalid')
+            signatures.add(item['signature'])
+            total += item['occurrences']
+        if (total != ledger['failed_total']
+                or any(not isinstance(item, str) or not re.fullmatch(r'[a-f0-9]{64}', item)
+                       for item in ledger['pending'] + ledger['completed'])
+                or len(set(ledger['pending'])) != len(ledger['pending'])
+                or len(set(ledger['completed'])) != len(ledger['completed'])
+                or set(ledger['pending']) & set(ledger['completed'])):
+            raise Blocked('retry_summary_state_invalid')
+        pending = len(ledger['pending'])
+        completed = len(ledger['completed'])
+        uncertain = ledger['uncertain'] or bool(pending)
+        uncertain_reason = ledger.get('uncertain_reason')
+        terminal_reason = ledger.get('terminal_reason')
+        if pending:
+            uncertain_reason = 'tool_execution_interrupted'
+            terminal_reason = 'tool_outcome_unknown'
+        if (uncertain_reason is not None and (not isinstance(uncertain_reason, str)
+                                               or not uncertain_reason.isidentifier())
+                or terminal_reason is not None and (not isinstance(terminal_reason, str)
+                                                     or not terminal_reason.isidentifier())):
+            raise Blocked('retry_summary_state_invalid')
+        return {'schema': 1, 'launch_id': launch_id, 'failed_total': ledger['failed_total'],
+                'uncertain': uncertain, 'uncertain_reason': uncertain_reason,
+                'terminal_reason': terminal_reason,
+                'entries': ledger['entries'], 'pending_count': pending,
+                'completed_count': completed}
+
+    @staticmethod
+    def session_outcome_report(commit, exit_code, session_failure, summary):
+        """Describe only what the managed session can prove after its CLI exits."""
+        if type(exit_code) is not int:
+            exit_code = None
+        failure = (session_failure if isinstance(session_failure, str)
+                   and session_failure.isidentifier() else None)
+        retry_reason = summary.get('terminal_reason')
+        if not retry_reason and summary.get('uncertain'):
+            retry_reason = summary.get('uncertain_reason') or 'tool_outcome_unknown'
+        if failure or retry_reason:
+            state = 'BLOCKED'
+            reason = failure or retry_reason
+        else:
+            state = 'INCOMPLETE'
+            reason = 'task_completion_unverified'
+        message = ('INCOMPLETE: task completion unverified; termination unknown'
+                   if state == 'INCOMPLETE' else 'BLOCKED: ' + reason)
+        return {'schema': 1, 'commit': commit, 'process_exit_code': exit_code,
+                'session_failure': failure, 'state': state, 'reason': reason, 'message': message,
+                'retry_summary_sha256': digest(encode(summary)),
+                'termination_reason': 'unknown', 'activity': 'unknown',
+                'retrieval': 'unknown', 'task_completion': 'unverified',
+                'review': 'pending', 'integration': 'not_applied'}
+
     def log(self):
         for path in sorted((self.home / 'events').glob('*.json'))[-30:]:
             item = read_json(path)
@@ -187,12 +338,39 @@ class Runtime:
     def running(self, channel):
         try:
             with self.session_lock(channel):
-                return None
+                return self.stale_session_marker(channel)
         except Blocked:
             try:
                 return read_json(self.running_path(channel))
             except FileNotFoundError:
                 return {'state': 'starting'}
+
+    def stale_session_marker(self, channel):
+        """Return only a safe marker summary when no process owns the channel lock."""
+        marker = self.running_path(channel)
+        result = {'state': 'stale', 'reason': 'stale_session_requires_reconciliation'}
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return result
+        if (not stat.S_ISREG(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or info.st_size > 4096):
+            return result
+        try:
+            with marker.open('rb') as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                return result
+            value = strict_json(raw.decode('utf-8'))
+            if (isinstance(value, dict) and set(value) == {'commit'}
+                    and isinstance(value['commit'], str) and COMMIT.fullmatch(value['commit'])):
+                result['commit'] = value['commit']
+        except (Blocked, OSError, ValueError, TypeError, KeyError):
+            pass
+        return result
 
     def status(self, *, headless=False):
         with self.state_lock():
@@ -204,8 +382,12 @@ class Runtime:
             print('Previous approved:', previous['identity']['commit'] if previous else 'none')
             for channel, session in running.items():
                 if session:
-                    print(f'Running {channel}:', session.get('commit', 'starting'),
-                          '| MCP verified' if session.get('commit') else '| awaiting preflight')
+                    if session.get('state') == 'stale':
+                        print(f'Stale {channel} session marker:', session.get('commit', 'unknown'),
+                              '| reconciliation required')
+                    else:
+                        print(f'Running {channel}:', session.get('commit', 'starting'),
+                              '| MCP verified' if session.get('commit') else '| awaiting preflight')
             if not any(running.values()):
                 print('Running: none')
             if headless:
@@ -277,19 +459,23 @@ class Runtime:
         return (*self.store.prepare(self.root, channel, commit), policy)
 
     @contextmanager
-    def open_session(self, channel, identity, source, policy, workspace, mode):
+    def open_session(self, channel, identity, source, policy, workspace, mode,
+                     profile_mode='production'):
+        if profile_mode == 'candidate_read_only' and channel != 'candidate':
+            raise Blocked('opencode_candidate_read_only_profile_unavailable')
         operation = load_integration(self.home, policy, 'startup')
         workspace.mkdir(parents=True, exist_ok=True)
         plain(workspace, stat.S_ISDIR)
         env = environment(workspace)
         cli = compatible_cli(policy, workspace, env)
         check_ollama()
-        expected = expected_startup(identity, source)
+        expected = expected_startup(identity, source, profile_mode)
         request = {'schema': SCHEMA, 'mode': mode, 'channel': channel, 'identity': identity,
                    'backend_path': expected['backend_path'], 'source': str(source),
                    'template': str(source / CONFIG), 'workspace': str(workspace),
                    'python': sys.executable, 'opencode': str(cli),
-                   'opencode_sha256': policy['opencode_sha256'], 'environment': env}
+                   'opencode_sha256': policy['opencode_sha256'], 'environment': env,
+                   'profile_mode': profile_mode}
         # The adapter owns a single verified connection for the entire context. The
         # CLI must never start a second, unverified OpenCode process after this check.
         try:
@@ -307,6 +493,13 @@ class Runtime:
             if observation != expected or (mode == 'launch' and not callable(interactive)):
                 raise Blocked('opencode_effective_session_mismatch')
             self.store.load(channel, identity['commit'], identity)
+            if profile_mode == 'candidate_read_only':
+                self.event_required('candidate_read_only_profile_verified',
+                                    commit=identity['commit'],
+                                    runtime_sha256=identity['source_sha256'],
+                                    permissions_sha256=READ_ONLY_PROFILE_SHA256,
+                                    allowed_tools=list(READ_ONLY_TOOLS),
+                                    denied_tools=list(READ_ONLY_DENIED_TOOLS))
             yield interactive
         finally:
             try:
@@ -315,19 +508,22 @@ class Runtime:
             except Exception:
                 raise Blocked('managed_session_cleanup_failed') from None
 
-    def probe(self, channel, identity, source, policy):
+    def probe(self, channel, identity, source, policy, profile_mode='production'):
         directory = self.home / 'probes'
         directory.mkdir(exist_ok=True)
         plain(directory, stat.S_ISDIR)
         with TemporaryDirectory(dir=directory) as probe:
-            with self.open_session(channel, identity, source, policy, Path(probe), 'doctor'):
+            with self.open_session(channel, identity, source, policy, Path(probe), 'doctor',
+                                   profile_mode):
                 pass
 
-    def doctor(self, channel, commit):
+    def doctor(self, channel, commit, profile_mode='production'):
         with self.state_lock():
             identity, source, policy = self.select(channel, commit)
-            self.probe(channel, identity, source, policy)
-        print(f'{channel} {identity["commit"]} | OpenCode {OPENCODE} | {MODEL} | MCP verified')
+            self.probe(channel, identity, source, policy, profile_mode)
+        suffix = ' | read-only candidate profile verified ' + READ_ONLY_PROFILE_SHA256[:12] \
+            if profile_mode == 'candidate_read_only' else ''
+        print(f'{channel} {identity["commit"]} | OpenCode {OPENCODE} | {MODEL} | MCP verified{suffix}')
 
     def qualify(self, commit, promote):
         if not COMMIT.fullmatch(commit):
@@ -394,29 +590,77 @@ class Runtime:
         self.event('rolled_back', commit=identity['commit'])
         print(f'{identity["commit"]} selected for next stable launch')
 
-    def launch(self, channel, commit):
+    def launch(self, channel, commit, profile_mode='production'):
+        if profile_mode == 'candidate_read_only' and channel != 'candidate':
+            raise Blocked('opencode_candidate_read_only_profile_unavailable')
         with ExitStack() as session:
             marker = self.running_path(channel)
             with self.state_lock():
                 session.enter_context(self.session_lock(channel))
-                marker.unlink(missing_ok=True)
+                if self.stale_session_marker(channel) is not None:
+                    raise Blocked('stale_session_requires_reconciliation')
                 identity, source, policy = self.select(channel, commit)
             commit = identity['commit']
             try:
                 workspace = self.home / 'workspaces' / channel / commit
-                with self.open_session(channel, identity, source, policy, workspace, 'launch') as run:
+                with self.open_session(channel, identity, source, policy, workspace, 'launch',
+                                       profile_mode) as run:
                     atomic_json(marker, {'commit': commit})
                     self.event('started', commit=commit)
                     print(f'{channel} {commit} | OpenCode {OPENCODE} | {MODEL} | MCP verified',
                           flush=True)
                     self.launch_summary()
                     print('Cloud escalation: separate owner approval required', flush=True)
+                    session_error = None
+                    outcome = None
+                    summary = None
+                    summary_persisted = False
                     try:
-                        outcome = run()
-                    except Exception:
-                        raise Blocked('managed_opencode_session_failed') from None
-                    if outcome != 0:
-                        raise Blocked('managed_opencode_session_failed')
+                        try:
+                            outcome = run()
+                        except KeyboardInterrupt:
+                            session_error = Blocked('managed_opencode_session_interrupted')
+                        except Exception:
+                            session_error = Blocked('managed_opencode_session_failed')
+                        if session_error is None and (type(outcome) is not int or outcome != 0):
+                            session_error = Blocked('managed_opencode_session_failed')
+                    finally:
+                        try:
+                            summary = self.retry_summary(run)
+                            self.event_required('invalid_call_retry_summary', commit=commit,
+                                                summary=summary)
+                            summary_persisted = True
+                        except Blocked as audit_error:
+                            if session_error is None:
+                                session_error = Blocked('retry_summary_persistence_failed')
+                            else:
+                                print('Retry summary persistence failed after session failure.',
+                                      file=sys.stderr)
+                                session_error.__cause__ = audit_error
+                    if summary is not None and summary_persisted:
+                        report = self.session_outcome_report(
+                            commit, outcome,
+                            str(session_error) if session_error is not None else None,
+                            summary)
+                        report_sha256 = digest(encode(report))
+                        try:
+                            self.event_required('managed_session_outcome', report=report,
+                                                report_sha256=report_sha256)
+                        except Blocked as audit_error:
+                            if session_error is None:
+                                session_error = Blocked('managed_session_outcome_persistence_failed')
+                            else:
+                                print('Session outcome report persistence failed after session failure.',
+                                      file=sys.stderr)
+                                session_error.__cause__ = audit_error
+                        else:
+                            print(json.dumps({'managed_session_outcome': report,
+                                              'report_sha256': report_sha256},
+                                             sort_keys=True, separators=(',', ':')), flush=True)
+                            if report['state'] == 'BLOCKED' and session_error is None:
+                                session_error = Blocked(report['reason'])
+                    if session_error is not None:
+                        raise session_error
             except Blocked as error:
                 self.event('startup_or_session_blocked', commit=commit, reason=str(error))
                 raise
@@ -449,9 +693,13 @@ def main():
     for command in ('rollback', 'logs'):
         commands.add_parser(command)
     for command in ('update', 'test', 'dev', 'candidate'):
-        commands.add_parser(command).add_argument('commit')
+        operation = commands.add_parser(command)
+        operation.add_argument('commit')
+        if command == 'candidate':
+            operation.add_argument('--read-only', action='store_true')
     doctor = commands.add_parser('doctor')
     doctor.add_argument('--headless', action='store_true')
+    doctor.add_argument('--read-only-candidate', action='store_true')
     choice = doctor.add_mutually_exclusive_group()
     choice.add_argument('--candidate', metavar='COMMIT')
     choice.add_argument('--dev', metavar='COMMIT')
@@ -605,17 +853,24 @@ def main():
             runtime.qualify(args.commit, promote=command == 'update')
         elif command == 'doctor':
             channel = 'candidate' if args.candidate else 'development' if args.dev else 'stable'
+            if args.read_only_candidate and channel != 'candidate':
+                raise Blocked('opencode_candidate_read_only_profile_unavailable')
             if args.headless:
+                if args.read_only_candidate:
+                    raise Blocked('opencode_candidate_read_only_profile_unavailable')
                 identity, source, _ = runtime.select(channel, args.candidate or args.dev, headless=True)
                 result = subprocess.run([sys.executable, '-I', '-B',
                                          str(source / 'scripts/windknot_verification.py'),
                                          'diagnose', '--home', str(home), '--runtime',
                                          identity['source_sha256']], cwd=source, timeout=60)
                 return result.returncode
-            runtime.doctor(channel, args.candidate or args.dev)
+            runtime.doctor(channel, args.candidate or args.dev,
+                           'candidate_read_only' if args.read_only_candidate else 'production')
         else:
             channel = {'dev': 'development', 'candidate': 'candidate'}.get(command, 'stable')
-            runtime.launch(channel, getattr(args, 'commit', None))
+            profile_mode = ('candidate_read_only' if command == 'candidate' and args.read_only
+                            else 'production')
+            runtime.launch(channel, getattr(args, 'commit', None), profile_mode)
     except Blocked as error:
         print(f'WindKnot blocked: {error}', file=sys.stderr)
         return 1

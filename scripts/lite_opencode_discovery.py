@@ -321,8 +321,13 @@ def read(operation, args):
             local.context(repository, scope)
         except (ValueError, OSError, KeyError, TypeError, SyntaxError) as error:
             reason = str(error)
-            return {'status': 'rejected', 'reason': reason if type(error) is ValueError
-                    and reason.isidentifier() else 'admission_unavailable'}
+            result = {'status': 'rejected', 'reason': reason if type(error) is ValueError
+                      and reason.isidentifier() else 'admission_unavailable'}
+            if reason == 'stale_base':
+                diagnostic = local.planned_creation_diagnostic_for_scope(repository, scope)
+                if diagnostic is not None:
+                    result['diagnostic'] = diagnostic
+            return result
         return {'status': 'policy_check_passed', 'repository': repository, 'scope': scope}
     policy = local.repository_policy(repository)
     root = local.repository_root(repository)
@@ -360,6 +365,11 @@ def read(operation, args):
                     require(path.stat().st_nlink == 1, 'linked_source_path')
             except (ValueError, OSError) as error:
                 item['availability'] = 'occupied' if planned and str(error) == 'stale_base' else 'unavailable'
+                if item['availability'] == 'occupied':
+                    diagnostic = local.planned_creation_diagnostic(root, item['path'])
+                    if diagnostic is not None:
+                        item['diagnostic'] = {key: value for key, value in diagnostic.items()
+                                              if key != 'path'}
             else:
                 item['availability'] = 'planned' if planned else 'present'
         return page(context, 'entries', paths, cursor)
