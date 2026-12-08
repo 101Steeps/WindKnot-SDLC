@@ -342,7 +342,8 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(Blocked, '^' + reason + '$'):
                     self.runtime.launch('stable', None)
                 record = next(read_json(path) for path in (self.home / 'events').glob('*.json')
-                              if read_json(path).get('event') == 'managed_session_outcome')
+                              if read_json(path).get('event') == 'managed_session_outcome'
+                              and read_json(path)['report']['reason'] == reason)
                 self.assertEqual(record['report']['state'], 'BLOCKED')
                 self.assertEqual(record['report']['reason'], reason)
                 self.assertEqual(record['report']['termination_reason'], 'unknown')
