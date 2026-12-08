@@ -157,6 +157,115 @@ class RuntimeTests(unittest.TestCase):
         backend = self.home / 'releases' / 'stable' / self.first / 'source' / BACKEND
         self.assertEqual(backend.read_bytes(), b'# synthetic one\r\n')
 
+    def test_stale_session_marker_is_reported_preserved_and_blocks_relaunch(self):
+        marker = self.runtime.running_path('candidate')
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(marker, {'commit': self.first})
+        original = marker.read_bytes()
+
+        output = StringIO()
+        with redirect_stdout(output):
+            self.runtime.status()
+        self.assertIn('Stale candidate session marker: ' + self.first, output.getvalue())
+        self.assertNotIn('Running candidate:', output.getvalue())
+
+        with patch.object(self.runtime, 'select') as select:
+            with self.assertRaisesRegex(Blocked, '^stale_session_requires_reconciliation$'):
+                self.runtime.launch('candidate', self.second)
+        select.assert_not_called()
+        self.assertEqual(marker.read_bytes(), original)
+
+        marker.unlink()
+        target = marker.parent / 'private-target'
+        target.write_bytes(b'{"commit":"' + self.first.encode('ascii') + b'"}')
+        marker.symlink_to(target)
+        with redirect_stdout(StringIO()):
+            self.runtime.status()
+        with patch.object(self.runtime, 'select') as select:
+            with self.assertRaisesRegex(Blocked, '^stale_session_requires_reconciliation$'):
+                self.runtime.launch('candidate', self.second)
+        select.assert_not_called()
+        self.assertTrue(marker.is_symlink())
+        self.assertEqual(target.read_bytes(), b'{"commit":"' + self.first.encode('ascii') + b'"}')
+        with self.runtime.session_lock('candidate'):
+            pass
+
+    def test_malformed_stale_session_marker_is_safe_and_preserved(self):
+        marker = self.runtime.running_path('development')
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b'{"commit":"not-a-commit","private":"do-not-report"}')
+        original = marker.read_bytes()
+
+        output = StringIO()
+        with redirect_stdout(output):
+            self.runtime.status()
+        self.assertIn('Stale development session marker: unknown | reconciliation required',
+                      output.getvalue())
+        self.assertNotIn('not-a-commit', output.getvalue())
+        self.assertNotIn('do-not-report', output.getvalue())
+
+        with patch.object(self.runtime, 'select') as select:
+            with self.assertRaisesRegex(Blocked, '^stale_session_requires_reconciliation$'):
+                self.runtime.launch('development', self.second)
+        select.assert_not_called()
+        self.assertEqual(marker.read_bytes(), original)
+
+    def test_stale_marker_filesystem_errors_are_fixed_and_fail_closed(self):
+        marker = self.runtime.running_path('candidate')
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b'{"commit":"' + self.first.encode('ascii') + b'"}')
+        with patch.object(Path, 'lstat', autospec=True, side_effect=PermissionError):
+            status = self.runtime.stale_session_marker('candidate')
+            self.assertEqual(status, {'state': 'stale',
+                                      'reason': 'stale_session_requires_reconciliation'})
+            with patch.object(self.runtime, 'select') as select:
+                with self.assertRaisesRegex(Blocked, '^stale_session_requires_reconciliation$'):
+                    self.runtime.launch('candidate', self.second)
+            select.assert_not_called()
+        self.assertEqual(marker.read_bytes(), b'{"commit":"' + self.first.encode('ascii') + b'"}')
+
+    def test_oversized_stale_marker_is_not_read_or_reported(self):
+        marker = self.runtime.running_path('candidate')
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b'x' * 4097)
+        with patch.object(Path, 'open', autospec=True) as open_marker:
+            status = self.runtime.stale_session_marker('candidate')
+            open_marker.assert_not_called()
+        self.assertEqual(status, {'state': 'stale',
+                                  'reason': 'stale_session_requires_reconciliation'})
+        with patch.object(self.runtime, 'select') as select:
+            with self.assertRaisesRegex(Blocked, '^stale_session_requires_reconciliation$'):
+                self.runtime.launch('candidate', self.second)
+        select.assert_not_called()
+        self.assertEqual(marker.stat().st_size, 4097)
+
+    def test_running_marker_is_active_only_while_channel_lock_is_held(self):
+        marker = self.runtime.running_path('candidate')
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(marker, {'commit': self.first})
+        command = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                   "from windknot_store import lock; "
+                   "with_lock = lock(Path(sys.argv[2]), 'busy'); with_lock.__enter__(); "
+                   "print('locked', flush=True); sys.stdin.readline()")
+        with subprocess.Popen([sys.executable, '-B', '-c', command, str(SCRIPTS),
+                               str(self.home / 'sessions/candidate.lock')],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), b'locked')
+                active = StringIO()
+                with redirect_stdout(active):
+                    self.runtime.status()
+                self.assertIn('Running candidate: ' + self.first + ' | MCP verified',
+                              active.getvalue())
+            finally:
+                child.kill()
+                child.wait(timeout=10)
+        stale = StringIO()
+        with redirect_stdout(stale):
+            self.runtime.status()
+        self.assertIn('Stale candidate session marker: ' + self.first, stale.getvalue())
+        self.assertTrue(marker.exists())
+
     def test_dirty_candidate_and_missing_integrations_fail_closed(self):
         with self.assertRaisesRegex(Blocked, 'qualification_adapter_missing'):
             self.runtime.qualify(self.second, promote=True)
