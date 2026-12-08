@@ -1,10 +1,11 @@
 """Owner policy and immutable task admission for the local MCP launcher."""
 from pathlib import Path
 import re
+import stat
 import sys
 
 import lite_mission as lite
-from lite_profiles import IDENTIFIER, checked_source, require, scoped_path
+from lite_profiles import IDENTIFIER, checked_source, link, require, scope_parts, scoped_path
 
 
 POLICIES = lite.ROOT / '.local/lite-input/opencode-policies.json'
@@ -205,6 +206,49 @@ def context(repository, scope):
     return record, spec
 
 
+def planned_creation_diagnostic(root, name):
+    """Describe an occupied approved creation path without following or reading it."""
+    try:
+        parts = scope_parts(name, test=True)
+        require(not any(link(path) for path in (root, *root.parents)))
+        current = root
+        for part in parts[:-1]:
+            require(current.is_dir())
+            matches = [path for path in current.iterdir() if path.name.casefold() == part.casefold()]
+            require(len(matches) == 1 and matches[0].name == part and not link(matches[0]))
+            current = matches[0]
+        require(current.is_dir())
+        matches = [path for path in current.iterdir() if path.name.casefold() == parts[-1].casefold()]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            kind = 'ambiguous'
+        else:
+            path = matches[0]
+            info = path.lstat()
+            if path.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
+                kind = 'link'
+            elif stat.S_ISREG(info.st_mode):
+                kind = 'regular_file'
+            elif stat.S_ISDIR(info.st_mode):
+                kind = 'directory'
+            else:
+                kind = 'other'
+        return {'path': name, 'expected': 'absent', 'observed': 'occupied', 'kind': kind,
+                'next_action': 'owner_resolve_occupied_path'}
+    except (OSError, ValueError):
+        return None
+
+
+def planned_creation_diagnostic_for_scope(repository, scope):
+    try:
+        policy = repository_policy(repository)
+        spec = scope_policy(policy, scope)
+        return planned_creation_diagnostic(repository_root(repository), spec['test'])
+    except (ValueError, OSError, KeyError, TypeError, SyntaxError):
+        return None
+
+
 def persist(key, record):
     from lite_opencode_consumer import encode, read_json, safe, save_new
     path = safe(PROPOSALS / (key + '.json'))
@@ -216,12 +260,14 @@ def persist(key, record):
     return key
 
 
-def rejected(repository, scope, reason, *, issue=None):
+def rejected(repository, scope, reason, *, issue=None, diagnostic=None):
     from lite_opencode_consumer import encode
     # IDs have already been validated by the MCP schema. Never persist free text.
     record = {'status': 'rejected', 'repository': repository, 'scope': scope, 'reason': reason}
     if issue is not None:
         record['issue'] = issue
+    if diagnostic is not None:
+        record['diagnostic'] = diagnostic
     key = 'deny-' + lite.sha(encode(record))[:32]
     return {'id': persist(key, record), **record, 'next_action': 'prepare_escalation'}
 
@@ -245,8 +291,10 @@ def admit_scope(repository, scope, *, issue=None):
         record, _ = context(repository, scope)
     except (ValueError, OSError, KeyError, TypeError, SyntaxError) as error:
         reason = str(error)
+        diagnostic = (planned_creation_diagnostic_for_scope(repository, scope)
+                      if reason == 'stale_base' else None)
         return rejected(repository, scope, reason if reason.isidentifier() else 'admission_unavailable',
-                        issue=issue)
+                        issue=issue, diagnostic=diagnostic)
     key = 'local-' + lite.sha(encode(record))[:32]
     return ConsumerTask(persist(key, record))
 

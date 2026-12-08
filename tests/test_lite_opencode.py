@@ -1189,7 +1189,84 @@ class ConsumerRouting(unittest.TestCase):
             route = {'repository': 'one', 'scope': 'value-scope'}
             tree = call('discover', operation='tree', **route)['entries']
             self.assertEqual(tree[-1]['availability'], 'occupied')
-            self.assertEqual(call('discover', operation='validate', **route)['reason'], 'stale_base')
+            self.assertEqual(tree[-1]['diagnostic'], {
+                'expected': 'absent', 'observed': 'occupied', 'kind': 'regular_file',
+                'next_action': 'owner_resolve_occupied_path'})
+            validation = call('discover', operation='validate', **route)
+            self.assertEqual(validation['reason'], 'stale_base')
+            self.assertEqual(validation['diagnostic'], {
+                'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+                'kind': 'regular_file', 'next_action': 'owner_resolve_occupied_path'})
+
+    def test_occupied_planned_path_rejection_is_actionable_and_never_dispatches(self):
+        self.register_policy()
+        root = self.directory / 'one'
+        target = root / 'tests/test_value.py'
+        secret = 'private fixture contents never appear in diagnostics'
+        target.write_text(secret, encoding='utf-8')
+        before = target.read_bytes()
+        with patch.object(lite, 'run') as run:
+            denial = self.local_preview()
+        run.assert_not_called()
+        diagnostic = {'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+                      'kind': 'regular_file', 'next_action': 'owner_resolve_occupied_path'}
+        self.assertEqual(denial['status'], 'rejected')
+        self.assertEqual(denial['reason'], 'stale_base')
+        self.assertEqual(denial['diagnostic'], diagnostic)
+        self.assertEqual(mcp.local.load(denial['id'])['diagnostic'], diagnostic)
+        self.assertFalse(lite.STORE.exists())
+        self.assertFalse(consumer.WORK.exists())
+        self.assertEqual(target.read_bytes(), before)
+        rendered = json.dumps(denial, sort_keys=True)
+        self.assertNotIn(secret, rendered)
+        self.assertNotIn(str(root), rendered)
+
+    def test_occupied_creation_diagnostic_uses_fixed_lstat_kinds(self):
+        self.register_policy()
+        root = self.directory / 'one'
+        expected = root / 'tests/test_value.py'
+        cases = [('casefold file', root / 'tests/Test_Value.py', 'regular_file'),
+                 ('directory', expected, 'directory')]
+        for name, path, kind in cases:
+            with self.subTest(name=name):
+                for existing in (expected, root / 'tests/Test_Value.py'):
+                    if existing.is_dir() and not existing.is_symlink():
+                        existing.rmdir()
+                    elif existing.exists() or existing.is_symlink():
+                        existing.unlink()
+                if kind == 'directory':
+                    path.mkdir()
+                else:
+                    path.write_text('private marker', encoding='utf-8')
+                with patch.object(lite, 'run') as run, redirect_stderr(StringIO()):
+                    result = call('discover', operation='validate', repository='one',
+                                  scope='value-scope')
+                run.assert_not_called()
+                self.assertEqual(result['reason'], 'stale_base')
+                self.assertEqual(result['diagnostic'], {
+                    'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+                    'kind': kind, 'next_action': 'owner_resolve_occupied_path'})
+                self.assertNotIn('private marker', json.dumps(result))
+
+    def test_occupied_symlink_diagnostic_does_not_follow_target(self):
+        self.register_policy()
+        root = self.directory / 'one'
+        target = root / 'tests/test_value.py'
+        secret = self.directory / 'outside-secret.txt'
+        secret.write_text('do not disclose or follow', encoding='utf-8')
+        try:
+            target.symlink_to(secret)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest('symlink fixture unavailable: ' + type(error).__name__)
+        with patch.object(lite, 'run') as run, redirect_stderr(StringIO()):
+            result = call('discover', operation='validate', repository='one', scope='value-scope')
+        run.assert_not_called()
+        self.assertEqual(result['reason'], 'stale_base')
+        self.assertEqual(result['diagnostic'], {
+            'path': 'tests/test_value.py', 'expected': 'absent', 'observed': 'occupied',
+            'kind': 'link', 'next_action': 'owner_resolve_occupied_path'})
+        self.assertNotIn('outside-secret', json.dumps(result))
+        self.assertNotIn('do not disclose', json.dumps(result))
 
     def test_github_resolves_two_repositories_and_reuses_existing_proposal(self):
         fetch = self.github_registry()
