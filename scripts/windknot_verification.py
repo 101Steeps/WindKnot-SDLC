@@ -319,7 +319,7 @@ class IssueRun:
             with configuration(self.home, approved):
                 check_delivery_review(self, value)
                 if 'qualification_context_sha256' in value:
-                    validate_qualification_context(self, value, approved)
+                    validate_qualification_context(self, value, approved, provenance=receipt)
             root = Path(value['worktree'])
             require(git(root, 'rev-parse', 'HEAD').decode().strip() == value['commit']
                     and git(root, 'rev-parse', 'HEAD^{tree}').decode().strip() == value['expected_tree']
@@ -1137,7 +1137,7 @@ def qualification_context(run, state, value, task, receipt, usage):
     return digest(encoded)
 
 
-def validate_qualification_context(run, state, value):
+def validate_qualification_context(run, state, value, *, provenance=None):
     """Recheck the coordinator binding without trusting model-authored fields."""
     path = run.directory / 'qualification-context.json'
     require(path.is_file(), 'qualification_context_changed')
@@ -1187,7 +1187,8 @@ def validate_qualification_context(run, state, value):
     require(state['admission'] == expected_admission
             and binding['scope_sha256'] == digest(consumer.encode(scope_spec)),
             'qualification_context_changed')
-    provenance = lite.resume(state['provenance_run'])
+    if provenance is None:
+        provenance = lite.resume(state['provenance_run'])
     require(provenance.get('execution') == 'executable_pass'
             and provenance.get('candidate_sha256') == state['candidate_sha256']
             and binding['provenance_sha256'] == digest(consumer.encode(provenance)),

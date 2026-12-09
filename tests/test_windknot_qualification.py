@@ -177,6 +177,26 @@ class QualificationProjectionTests(unittest.TestCase):
                 binding = verification.validate_qualification_context(run, state, value)
             self.assertEqual(binding['scope_sha256'], digest(verification.consumer.encode(spec)))
 
+    def test_historical_binding_uses_status_validated_baseline_receipt(self):
+        with TemporaryDirectory() as temporary:
+            run, state, value, store, provenance, _ = self.binding_fixture(temporary)
+            run.historical = True
+            spec = {'scope': 'slice-7'}
+            with patch.object(verification, 'admitted', return_value=state['admission']), \
+                 patch.object(verification.github, 'issue_identity', return_value=('example/repo', 7)), \
+                 patch.object(verification.github, 'canonical_issue_url', return_value=run.url), \
+                 patch.object(verification.github, 'registration', return_value={
+                     'repository': 'example/repo', 'issues': {'7': {'scopes': ['slice-7'],
+                         'requirements_sha256': state['admission']['requirements_sha256']}}}), \
+                 patch.object(verification.policy, 'repository_policy', return_value={'scopes': {}}), \
+                 patch.object(verification.policy, 'scope_policy', return_value=spec), \
+                 patch.object(verification.policy, 'context', side_effect=AssertionError('live root context')), \
+                 patch.object(verification.lite, 'resume', side_effect=AssertionError('replay current root')), \
+                 patch.object(verification.lite, 'STORE', store):
+                result = verification.validate_qualification_context(
+                    run, state, value, provenance=provenance)
+            self.assertEqual(result['scope_sha256'], digest(verification.consumer.encode(spec)))
+
     def test_stale_scope_provenance_or_review_file_blocks_binding(self):
         with TemporaryDirectory() as temporary:
             run, state, value, store, provenance, scope_record = self.binding_fixture(temporary)
