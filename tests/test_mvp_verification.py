@@ -377,6 +377,38 @@ class ExternalReviewReportTests(unittest.TestCase):
                 delivery.external_approve(run, proposal, lambda _: self.fail('legacy approval prompt'))
 
 
+class QualificationScopeBindingTests(unittest.TestCase):
+    def test_scope_binding_uses_policy_scope_not_runtime_inputs_overlay(self):
+        scope_spec = {
+            'source': 'example.py', 'symbol': 'select', 'test': 'tests/test_regression.py',
+            'context': [], 'selector': 'literal_unittest', 'requirement': 'Preserve values.',
+            'test_requirement': 'Keep zeros.', 'attempts_per_task': 2,
+            'import_root': '.', 'module': 'example',
+            'regression': {'args': [[0]], 'baseline': [], 'expected': [0]},
+            'compatibility': [],
+        }
+        record = {'inputs': {'example.py': {'role': 'production', 'sha256': 'a' * 64}}}
+        # ConsumerTask.spec is the policy scope plus this runtime admission overlay.
+        execution_spec = {**scope_spec, 'inputs': record['inputs']}
+        policy_digest = digest(consumer.encode(scope_spec))
+        initial_record = {'inputs': dict(record['inputs'])}
+        refreshed_record = {'inputs': dict(record['inputs'])}
+        admission = {'url': 'https://github.com/example/fixture/issues/7',
+                     'repository': 'fixture', 'scope': 'select-values',
+                     'baseline': 'b' * 40, 'requirements_sha256': 'c' * 64,
+                     'admission_sha256': digest(consumer.encode(initial_record))}
+        expected_admission = {'url': 'https://github.com/example/fixture/issues/7',
+                              'repository': 'fixture', 'scope': 'select-values',
+                              'baseline': 'b' * 40, 'requirements_sha256': 'c' * 64,
+                              'admission_sha256': digest(consumer.encode(refreshed_record))}
+        self.assertEqual(admission, expected_admission)
+        self.assertNotEqual(digest(consumer.encode(execution_spec)), policy_digest)
+        with patch.object(delivery.policy, 'context', return_value=(record, scope_spec)) as context:
+            actual = delivery.qualification_scope_sha256('fixture', 'select-values')
+        context.assert_called_once_with('fixture', 'select-values')
+        self.assertEqual(actual, policy_digest)
+
+
 @unittest.skipUnless(os.environ.get('WINDKNOT_DOCKER_SLICE') == '1',
                      'explicit trusted host real-Docker slice')
 class DeliveryIntegrationTests(unittest.TestCase):

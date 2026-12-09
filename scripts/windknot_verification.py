@@ -1047,6 +1047,12 @@ def review_candidate(task, receipt, verification, value, client=None):
                      'output_tokens': response.get('eval_count')}
 
 
+def qualification_scope_sha256(repository, scope):
+    """Hash the owner policy scope, excluding runtime-only task overlays."""
+    _, scope_spec = policy.context(repository, scope)
+    return digest(consumer.encode(scope_spec))
+
+
 def qualification_context(run, state, value, task, receipt, usage):
     """Bind trusted coordinator-observed engineering and review invocations."""
     require(isinstance(usage, dict)
@@ -1078,7 +1084,8 @@ def qualification_context(run, state, value, task, receipt, usage):
         'capability_sha256': state['capability_sha256'],
         'admission_sha256': digest(consumer.encode(state['admission'])),
         'requirements_sha256': state['admission']['requirements_sha256'],
-        'scope_sha256': digest(consumer.encode(task.spec)),
+        'scope_sha256': qualification_scope_sha256(
+            state['admission']['repository'], state['admission']['scope']),
         'candidate_sha256': state['candidate_sha256'],
         'commit': state['commit'],
         'tree': state['expected_tree'],
