@@ -408,6 +408,26 @@ class QualificationScopeBindingTests(unittest.TestCase):
         context.assert_called_once_with('fixture', 'select-values')
         self.assertEqual(actual, policy_digest)
 
+    def test_historical_status_revalidates_policy_scope_without_reopening_live_admission(self):
+        scope_spec = {'source': 'example.py', 'symbol': 'select'}
+        admission = {'url': 'https://github.com/example/fixture/issues/7',
+                     'repository': 'fixture', 'scope': 'select-values',
+                     'baseline': 'b' * 40, 'requirements_sha256': 'c' * 64,
+                     'admission_sha256': 'd' * 64}
+        state = {'admission': admission}
+        value = {'baseline': 'b' * 40}
+        issue_approval = {'requirements_sha256': 'c' * 64}
+        run = type('HistoricalRun', (), {
+            'historical': True, 'url': 'https://github.com/example/fixture/issues/7'})()
+        with patch.object(delivery.policy, 'repository_policy', return_value={'scopes': {}}), \
+                patch.object(delivery.policy, 'scope_policy', return_value=scope_spec) as scope_policy, \
+                patch.object(delivery.policy, 'context', side_effect=AssertionError('live root context')):
+            expected, actual_scope = delivery.qualification_admission_scope(
+                run, state, value, issue_approval, 'fixture', 'select-values')
+        self.assertEqual(expected, admission)
+        self.assertEqual(actual_scope, scope_spec)
+        scope_policy.assert_called_once_with({'scopes': {}}, 'select-values')
+
 
 @unittest.skipUnless(os.environ.get('WINDKNOT_DOCKER_SLICE') == '1',
                      'explicit trusted host real-Docker slice')

@@ -1053,6 +1053,30 @@ def qualification_scope_sha256(repository, scope):
     return digest(consumer.encode(scope_spec))
 
 
+def qualification_admission_scope(run, state, value, issue_approval, repository, scope):
+    """Recheck live admission; historical reads use the bound pre-integration snapshot."""
+    admission = state.get('admission')
+    require(isinstance(admission, dict), 'qualification_context_changed')
+    if getattr(run, 'historical', False):
+        # The registered root may contain the delivered creation-path files now.
+        # Historical status separately revalidates the original baseline and receipt.
+        scope_spec = policy.scope_policy(policy.repository_policy(repository), scope)
+        admission_sha256 = admission.get('admission_sha256')
+        require(isinstance(admission_sha256, str)
+                and re.fullmatch(r'[a-f0-9]{64}', admission_sha256),
+                'qualification_context_changed')
+    else:
+        scope_record, scope_spec = policy.context(repository, scope)
+        admission_sha256 = digest(consumer.encode(scope_record))
+    expected_admission = {
+        'url': run.url, 'repository': repository, 'scope': scope,
+        'baseline': value['baseline'],
+        'requirements_sha256': issue_approval['requirements_sha256'],
+        'admission_sha256': admission_sha256,
+    }
+    return expected_admission, scope_spec
+
+
 def qualification_context(run, state, value, task, receipt, usage):
     """Bind trusted coordinator-observed engineering and review invocations."""
     require(isinstance(usage, dict)
@@ -1158,11 +1182,8 @@ def validate_qualification_context(run, state, value):
             'qualification_context_changed')
     repository = registration['repository']
     scope = issue_approval['scopes'][0]
-    scope_record, scope_spec = policy.context(repository, scope)
-    expected_admission = {'url': run.url, 'repository': repository, 'scope': scope,
-                          'baseline': value['baseline'],
-                          'requirements_sha256': issue_approval['requirements_sha256'],
-                          'admission_sha256': digest(consumer.encode(scope_record))}
+    expected_admission, scope_spec = qualification_admission_scope(
+        run, state, value, issue_approval, repository, scope)
     require(state['admission'] == expected_admission
             and binding['scope_sha256'] == digest(consumer.encode(scope_spec)),
             'qualification_context_changed')
