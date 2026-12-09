@@ -117,6 +117,48 @@ class OpenCodeStartupTests(unittest.TestCase):
                 with self.assertRaisesRegex(Blocked, 'backend_or_catalogue_mismatch'):
                     adapter.verify_catalogue(self.workspace, challenge, self.request)
 
+    def test_server_run_uses_verified_server_argv_job_and_exit_code(self):
+        from unittest.mock import Mock, patch
+
+        server = adapter.Server.__new__(adapter.Server)
+        server.cli = 'pinned-opencode-cli'
+        server.url = 'http://127.0.0.1:43123'
+        server.workspace = self.workspace
+        server.env = {'PATH': 'private-test-path'}
+        server.password = 'not-printed-test-secret'
+        server.job = Mock()
+        child = Mock(pid=1234)
+        child.wait.return_value = 7
+        with patch.object(adapter.subprocess, 'Popen', return_value=child) as popen:
+            self.assertEqual(server.run(), 7)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], ['pinned-opencode-cli', '--server',
+                                   'http://127.0.0.1:43123', str(self.workspace)])
+        self.assertEqual(kwargs['cwd'], self.workspace)
+        self.assertEqual(kwargs['env']['PATH'], 'private-test-path')
+        self.assertEqual(kwargs['env']['OPENCODE_PASSWORD'], 'not-printed-test-secret')
+        server.job.assign.assert_called_once_with(1234)
+        child.wait.assert_called_once_with()
+
+    def test_server_run_terminates_child_if_job_assignment_fails(self):
+        from unittest.mock import Mock, patch
+
+        server = adapter.Server.__new__(adapter.Server)
+        server.cli = 'pinned-opencode-cli'
+        server.url = 'http://127.0.0.1:43123'
+        server.workspace = self.workspace
+        server.env = {}
+        server.password = 'not-printed-test-secret'
+        server.job = Mock()
+        server.job.assign.side_effect = Blocked('job_assignment_failed')
+        child = Mock(pid=1234)
+        with patch.object(adapter.subprocess, 'Popen', return_value=child) as popen:
+            with self.assertRaisesRegex(Blocked, '^job_assignment_failed$'):
+                server.run()
+        popen.assert_called_once()
+        child.terminate.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=5)
+
     def test_retry_ledger_state_file_does_not_collide_with_json_catalogue(self):
         challenge = 'a' * 32
         receipts = self.workspace / 'receipts'

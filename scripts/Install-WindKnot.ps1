@@ -45,6 +45,15 @@ New-Item -ItemType Directory -Path $bin | Out-Null
 foreach ($name in @('windknot.cmd', 'windknot_runtime.py', 'windknot_store.py', 'lite_mission.py', 'pragmatic_admission.py')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $bin
 }
+$qualificationRuntime = Join-Path $bin 'qualification-runtime'
+New-Item -ItemType Directory -Path $qualificationRuntime | Out-Null
+foreach ($name in @('windknot_verification.py', 'lite_hybrid.py', 'lite_literal_acceptance.py',
+        'lite_mission.py', 'lite_opencode_consumer.py', 'lite_opencode_github.py',
+        'lite_opencode_policy.py', 'lite_opencode_workflow.py', 'lite_profiles.py',
+        'lite_usage.py', 'lite_codex_usage.py', 'lite_usage_primitives.py',
+        'pragmatic_admission.py', 'windknot_store.py')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $qualificationRuntime
+}
 $configuration = @{ schema = 1; source = $sourceRoot } | ConvertTo-Json
 [IO.File]::WriteAllText((Join-Path $staging 'install.json'), $configuration)
 [IO.Directory]::Move($staging, $install)
