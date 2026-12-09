@@ -5,6 +5,7 @@ import os
 import shutil
 import types
 from tempfile import TemporaryDirectory
+from contextlib import nullcontext
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -281,6 +282,103 @@ class QualificationProjectionTests(unittest.TestCase):
             (run.directory / 'qualification-context.json').unlink()
             with self.assertRaisesRegex(ValueError, 'qualification_context_changed'):
                 verification.validate_qualification_context(run, state, value)
+
+    def test_positive_adapter_path_accepts_canonical_scope_with_runtime_inputs_overlay(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / 'home'
+            (home / 'integrations').mkdir(parents=True)
+            scripts = root / 'trusted-scripts'
+            scripts.mkdir()
+            candidate = root / 'candidate'
+            candidate.mkdir()
+            adapter_file = home / 'integrations' / 'qualification.py'
+            adapter_file.write_text('', encoding='ascii')
+            issue_url = 'https://github.com/example/repo/issues/7'
+            identity = {'commit': 'e' * 40, 'source_sha256': 'f' * 64}
+            capability_sha = '1' * 64
+            capability = {'mission_id': '2' * 32, 'review': {'kind': 'local', 'digest': '3' * 64}}
+            scope_spec = {'source': 'example.py', 'symbol': 'select'}
+            task_spec = {**scope_spec,
+                         'inputs': {'example.py': {'role': 'production', 'sha256': '4' * 64}}}
+            state = {'status': 'READY_FOR_INTEGRATION', 'runtime': identity['source_sha256'],
+                     'capability_sha256': capability_sha, 'qualification_context_sha256': '5' * 64,
+                     'candidate_sha256': '6' * 64, 'commit': identity['commit'],
+                     'expected_tree': '7' * 40, 'provenance_run': 'run-7',
+                     'admission': {'requirements_sha256': '8' * 64},
+                     'verification': {'checks': []}, 'security': {'scan': 'pass'}}
+            binding = {'review_profile_sha256': qualification._digest(
+                           qualification._encode(capability['review'])),
+                       'issue_url': issue_url, 'requirements_sha256': '8' * 64,
+                       'scope_sha256': qualification._digest(qualification._encode(scope_spec)),
+                       'candidate_sha256': state['candidate_sha256'], 'provenance_run': 'run-7',
+                       'verification_sha256': qualification._digest(
+                           qualification._encode(state['verification'])),
+                       'security_sha256': qualification._digest(qualification._encode(state['security']))}
+            receipt = {'run_id': 'run-7', 'candidate_sha256': state['candidate_sha256']}
+            provenance = {'execution': 'executable_pass', 'candidate_sha256': state['candidate_sha256']}
+            policy_bytes = b'{"required_checks":["unittest"]}'
+            (home / 'policy.json').write_bytes(policy_bytes)
+            (scripts / 'windknot_verification.py').write_text(f'''
+import json
+from contextlib import contextmanager
+from pathlib import Path
+IDENTITY = {identity!r}
+CANDIDATE = {str(candidate)!r}
+CAPABILITY = {capability!r}
+CAPABILITY_SHA = {capability_sha!r}
+ISSUE_URL = {issue_url!r}
+STATE = {state!r}
+BINDING = {binding!r}
+TASK_SPEC = {task_spec!r}
+RECEIPT = {receipt!r}
+PROVENANCE = {provenance!r}
+class Consumer:
+    @staticmethod
+    def encode(value):
+        return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+consumer = Consumer()
+class Store:
+    def __init__(self, home): pass
+    def load(self, *args): return IDENTITY, Path(CANDIDATE)
+def document(path):
+    raw = Path(path).read_bytes()
+    return json.loads(raw), __import__('hashlib').sha256(raw).hexdigest()
+def capability(home, runtime): return CAPABILITY, CAPABILITY_SHA
+def active_issue(capability): return ISSUE_URL
+class IssueRun:
+    def __init__(self, home, url, runtime, mission_id): pass
+    def status(self): return STATE
+def validate_qualification_context(run, state, capability):
+    assert BINDING['scope_sha256'] == __import__('hashlib').sha256(consumer.encode({scope_spec!r})).hexdigest()
+    return BINDING
+@contextmanager
+def configuration(home, capability): yield
+class Lite:
+    def resume(self, run_id): return PROVENANCE
+lite = Lite()
+def revalidate_scoped_candidate(run, capability, state):
+    return type('Task', (), {{'spec': TASK_SPEC}})(), RECEIPT, None
+''',encoding='utf-8')
+            owner_policy = {'required_checks': ['unittest']}
+            expected_checks = sorted(set(owner_policy['required_checks']) |
+                                     {'security', 'provenance', 'independent_review'})
+            self.assertNotEqual(qualification._digest(qualification._encode(task_spec)),
+                                binding['scope_sha256'])
+            request = {'schema': 1, 'mode': 'test', 'identity': identity,
+                       'source': str(candidate),
+                       'policy_sha256': qualification._digest(policy_bytes),
+                       'required_checks': expected_checks}
+            checks = {name: {'outcome': 'pass', 'evidence_sha256': 'a' * 64}
+                      for name in expected_checks}
+            with patch.object(qualification, '__file__', str(adapter_file)), \
+                 patch.object(qualification, '__trusted_scripts__', scripts, create=True), \
+                 patch.object(qualification, '_verify_trusted_bundle'), \
+                 patch.object(qualification, '_trusted_modules', side_effect=lambda *a, **k: nullcontext()), \
+                 patch.object(qualification, 'build_checks', return_value=checks):
+                result = qualification.verify(request)
+            self.assertEqual(result['checks'], checks)
+            self.assertEqual(result['identity'], identity)
 
     def test_adapter_rejects_malformed_runtime_request_before_file_access(self):
         with self.assertRaisesRegex(ValueError, 'qualification_evidence_missing_or_stale'):

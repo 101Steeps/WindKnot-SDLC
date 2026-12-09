@@ -217,7 +217,6 @@ def verify(request):
                 provenance = verification.lite.resume(state['provenance_run'])
             _require(binding.get('issue_url') == issue_url
                      and binding.get('requirements_sha256') == state['admission']['requirements_sha256']
-                     and binding.get('scope_sha256') == _digest(verification.consumer.encode(task.spec))
                      and binding.get('candidate_sha256') == receipt.get('candidate_sha256')
                      and binding.get('provenance_run') == receipt.get('run_id')
                      and binding.get('verification_sha256') == _digest(verification.consumer.encode(state['verification']))
