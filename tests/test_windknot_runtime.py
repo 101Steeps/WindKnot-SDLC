@@ -449,6 +449,53 @@ class RuntimeTests(unittest.TestCase):
                          {item['report_sha256'] for item in records})
         self.assertNotIn('private provider output', output.getvalue())
         self.assertNotIn('sensitive Ctrl-C detail', output.getvalue())
+        reports = [item['report'] for item in records]
+        self.assertCountEqual([(item['failure_stage'], item['failure_category']) for item in reports], [
+            ('client_exit', 'nonzero_exit'), ('client_run', 'runtime_error'),
+            ('client_run', 'interrupted')])
+        self.assertNotIn('private provider output', repr(records))
+        self.assertNotIn('sensitive Ctrl-C detail', repr(records))
+
+    def test_cleanup_failure_is_classified_in_existing_blocked_event(self):
+        from contextlib import contextmanager
+        original_startup = self.startup
+
+        @contextmanager
+        def fail_cleanup(request):
+            try:
+                with original_startup(request) as session:
+                    yield session
+            finally:
+                raise Blocked('managed_session_cleanup_failed')
+
+        self.interactive = lambda: 7
+        with self.synthetic_integrations():
+            self.runtime.qualify(self.first, promote=True)
+            with patch.object(self, 'startup', fail_cleanup):
+                with self.assertRaisesRegex(Blocked, '^managed_session_cleanup_failed$'):
+                    self.runtime.launch('stable', None)
+        outcome = next(read_json(path)['report']
+                       for path in (self.home / 'events').glob('*.json')
+                       if read_json(path).get('event') == 'managed_session_outcome')
+        self.assertEqual(outcome['failure_stage'], 'client_exit')
+        self.assertEqual(outcome['failure_category'], 'nonzero_exit')
+        records = [read_json(path) for path in (self.home / 'events').glob('*.json')
+                   if read_json(path).get('event') == 'startup_or_session_blocked']
+        record = records[-1]
+        self.assertEqual(record['reason'], 'managed_session_cleanup_failed')
+        self.assertEqual(record['failure_stage'], 'session_cleanup')
+        self.assertEqual(record['failure_category'], 'blocked')
+
+    def test_unrecognized_exception_diagnostic_is_fixed_and_bounded(self):
+        report = wk.Runtime.session_outcome_report(
+            self.first, None, 'managed_opencode_session_failed',
+            {'failed_total': 0, 'uncertain': False, 'terminal_reason': None},
+            'client_run', 'unrecognized-sensitive-class')
+        self.assertIsNone(report['failure_category'])
+        self.assertEqual(report['failure_stage'], 'client_run')
+        self.assertNotIn('unrecognized-sensitive-class', repr(report))
+        self.assertEqual(wk.exception_category(RuntimeError('private')), 'runtime_error')
+        self.assertEqual(wk.exception_category(Exception('private')), 'other')
 
     def test_retry_terminal_or_uncertain_state_blocks_session_outcome(self):
         scenarios = (
@@ -512,6 +559,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn('INCOMPLETE: task completion unverified', output.getvalue())
         self.assertFalse(any(read_json(path).get('event') == 'managed_session_outcome'
                              for path in (self.home / 'events').glob('*.json')))
+        blocked = [read_json(path) for path in (self.home / 'events').glob('*.json')
+                   if read_json(path).get('event') == 'startup_or_session_blocked']
+        outcome_failure = next(item for item in blocked
+                               if item['reason'] == 'managed_session_outcome_persistence_failed')
+        self.assertEqual(outcome_failure['failure_stage'], 'outcome_persistence')
+        self.assertEqual(outcome_failure['failure_category'], 'blocked')
 
     def test_completed_mutation_is_audited_without_marking_session_uncertain(self):
         def completed_mutation():
@@ -542,6 +595,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn('INCOMPLETE: task completion unverified', output.getvalue())
         self.assertFalse(any(read_json(path).get('event') == 'managed_session_outcome'
                              for path in (self.home / 'events').glob('*.json')))
+        blocked = [read_json(path) for path in (self.home / 'events').glob('*.json')
+                   if read_json(path).get('event') == 'startup_or_session_blocked']
+        summary_failure = next(item for item in blocked
+                               if item['reason'] == 'retry_summary_persistence_failed')
+        self.assertEqual(summary_failure['failure_stage'], 'retry_summary_persistence')
+        self.assertEqual(summary_failure['failure_category'], 'blocked')
 
         with self.synthetic_integrations():
             self.runtime.qualify(self.first, promote=True)
