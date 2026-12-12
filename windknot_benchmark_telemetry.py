@@ -22,6 +22,17 @@ def extract_telemetry(response):
         eval_count, eval_duration
     )
 
+    # Validation logic: Reject if total_duration is shorter than the sum of valid components
+    if total_duration is not None:
+        sum_durations = 0
+        if prompt_eval_duration is not None:
+            sum_durations += prompt_eval_duration
+        if eval_duration is not None:
+            sum_durations += eval_duration
+        
+        if total_duration < sum_durations:
+            return None
+
     load_seconds = None
     if load_duration is not None:
         load_seconds = load_duration / 1000000000
