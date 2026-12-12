@@ -190,6 +190,45 @@ class CandidateTests(unittest.TestCase):
             bound.proposal(json.dumps({'task_id': 'single', 'status': 'proposal', 'edits': [edit]}),
                            task, {'bounds.py': OLD}, {'bounds.py': scope})
 
+    def test_single_symbol_replacement_accepts_only_unchanged_module_context(self):
+        task = {'id': 'single', 'symbol_replacement': True, 'allowed_imports': []}
+        source = (b'"""Bounds."""\nimport os\n\n\ndef limit(value):\n    return value or None\n\n\n'
+                  b'def untouched():\n    return 7\n')
+        scope = {'role': 'production', 'operation': 'modify', 'symbols': ['limit'],
+                 'base_sha256': bound.digest(source)}
+        expected = source.replace(b'return value or None', b'return value')
+
+        def run(new, before=source):
+            edit = {'path': 'bounds.py', 'operation': 'replace', 'new': new}
+            data = json.dumps({'task_id': 'single', 'status': 'proposal', 'edits': [edit]})
+            return bound.proposal(data, task, {'bounds.py': before},
+                                  {'bounds.py': {**scope, 'base_sha256': bound.digest(before)}})[0]
+
+        module = expected.decode()
+        for suffix in ('', '\n\n'):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(run(module.rstrip('\n') + suffix)['bounds.py'], expected)
+        crlf = source.replace(b'\n', b'\r\n')
+        self.assertEqual(run(module, crlf)['bounds.py'], expected.replace(b'\n', b'\r\n'))
+        rejected = [
+            module.replace('"""Bounds."""', '"""Changed."""'),
+            module.replace('import os\n', 'import os\nimport sys\n'),
+            module.replace('import os\n', ''),
+            module.replace('\n\n\ndef limit', '\n\n# note\ndef limit'),
+            module.replace('return 7', 'return 6'),
+            module + '\n\ndef extra():\n    return 1\n',
+            module + '# outside\n',
+            module + '\n\ndef limit(value):\n    return value\n',
+            module.replace('def limit', '@staticmethod\ndef limit'),
+            module.replace('def limit', 'async def limit'),
+            module.replace('def limit(value)', 'def limit(value, extra=0)'),
+            module.split('def untouched')[0],
+            module[module.index('def limit'):],
+        ]
+        for new in rejected:
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, 'symbol_scope'):
+                run(new)
+
     def test_test_only_scope_cannot_include_production(self):
         self.task['profile'] = 'test_only'
         with self.assertRaises(ValueError):
