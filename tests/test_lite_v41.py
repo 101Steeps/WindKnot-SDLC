@@ -261,6 +261,16 @@ class CandidateTests(unittest.TestCase):
                     'def limit(value):\n    return value' + '.x' * 50000):
             with self.subTest(new=new[:60]), self.assertRaisesRegex(ValueError, 'symbol_scope'):
                 run(new, tail)
+        for char in '\u2028\u2029\x0b\x0c\x1c\x1d\x1e\x85':
+            for base in (f"X = 'a{char}b'\ndef limit(value):\n    return 1\n",
+                         f"import os\ndef limit(value):\n    return 'a{char}b'\n",
+                         f"def limit(value):\n    return 1  # a{char}b\n"):
+                with self.subTest(char=repr(char), base=base[:12]), \
+                        self.assertRaisesRegex(ValueError, 'symbol_scope'):
+                    run('def limit(value):\n    return 2', base.encode())
+            after = f"def limit(value):\n    return 1\n\n\ndef other():\n    return 'a{char}b'\n".encode()
+            self.assertEqual(run('def limit(value):\n    return 2', after)['bounds.py'],
+                             after.replace(b'return 1', b'return 2'))
 
     def test_test_only_scope_cannot_include_production(self):
         self.task['profile'] = 'test_only'

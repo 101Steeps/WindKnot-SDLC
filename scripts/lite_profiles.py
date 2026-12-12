@@ -100,6 +100,10 @@ def replace_symbol(name, before, symbol, edit):
             and not matches[0].decorator_list, 'symbol_scope')
     node = matches[0]
     lines = source.splitlines(keepends=True)
+    # AST line numbers count only \n. Another splitlines() boundary on or before the last line
+    # of the approved function would misalign the splice, so such sources fail closed.
+    require(not set('\x0b\x0c\x1c\x1d\x1e\x85  ')
+            & set('\n'.join(source.split('\n')[:node.end_lineno])), 'symbol_scope')
     original = ''.join(lines[node.lineno - 1:node.end_lineno])
     if 'old' in edit:
         require(edit['old'] in (original, original.removesuffix('\n')), 'ambiguous_anchor')
