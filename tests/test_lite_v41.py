@@ -229,6 +229,27 @@ class CandidateTests(unittest.TestCase):
             with self.subTest(new=new), self.assertRaisesRegex(ValueError, 'symbol_scope'):
                 run(new)
 
+        header = b'# header\n\n\ndef limit(value):\n    return 1\n# tail\n'
+        for suffix in ('', '\n'):
+            with self.subTest(header_suffix=suffix):
+                new = header.decode().replace('return 1', 'return 2').rstrip('\n') + suffix
+                self.assertEqual(run(new, header)['bounds.py'], header.replace(b'return 1', b'return 2'))
+        for new in ('# changed\n\n\ndef limit(value):\n    return 2\n# tail\n',
+                    '# header\n\n\ndef limit(value):\n    return 2\n# tail\n# extra\n',
+                    '\n# header\n\n\ndef limit(value):\n    return 2\n# tail\n',
+                    '\ndef limit(value):\n    return 2'):
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, 'symbol_scope'):
+                run(new, header)
+        # Python counts lines only at \n: other splitlines() boundaries must fail closed.
+        for char in '  \x0b\x0c\x1c\x1d\x1e\x85':
+            before = f"import os\ndef limit(value):\n    return 'a{char}b'\n"
+            for new, base in ((before.replace("'a", "'x"), before.encode()),
+                              (module.replace('return value\n', f"return '{char}'\n"), source)):
+                with self.subTest(char=repr(char)), self.assertRaisesRegex(ValueError, 'symbol_scope'):
+                    run(new, base)
+        with self.assertRaisesRegex(ValueError, 'symbol_scope'):
+            run(module.replace('return value\n', 'return value\\\n'))
+
     def test_test_only_scope_cannot_include_production(self):
         self.task['profile'] = 'test_only'
         with self.assertRaises(ValueError):

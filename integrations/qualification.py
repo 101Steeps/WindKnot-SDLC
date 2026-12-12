@@ -23,7 +23,7 @@ TRUSTED_MODULE_SHA256 = {
     'lite_opencode_github.py': 'b954c99c8ba27756324f9f85847b475d95bb7829f1282832670e8229cb99dd0e',
     'lite_opencode_policy.py': 'acef929d89e31df54ff8465b005f098e6e2c9c9df088616ff0ec2cf92a753930',
     'lite_opencode_workflow.py': '4554f1a5e3988cbfefbf3bcc85aaa55e21baaf5003db41b805ecde9c0923df6e',
-    'lite_profiles.py': 'ce92e97203c4d331d66e7f35eec99d9468a8976628d4fb34da07dccf382b1a3c',
+    'lite_profiles.py': '98f11f2f37ad0bd880a2751d1fb8ba30750f9db2ed4f731a77468fafb542a8e0',
     'lite_usage.py': '62d4310d33cfc8a55825ddea54121c45693ee548abb0405aa117c33fae8e63c0',
     'lite_codex_usage.py': '7918570044b3d7773eef3c780bca9d4635c20cee5cfad41640d29b2827d95b91',
     'lite_usage_primitives.py': '52a8a36fa7b9753ce81f5a5d1a68c0335f6b05acfc52b4741b88c416c1e9627f',
