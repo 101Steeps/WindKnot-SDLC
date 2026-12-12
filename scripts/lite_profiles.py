@@ -112,6 +112,18 @@ def replace_symbol(name, before, symbol, edit):
         compile(parsed, '<replacement>', 'exec')
     except (SyntaxError, ValueError, TypeError):
         raise ValueError('symbol_scope') from None
+    if len(parsed.body) != 1:
+        # A whole-module response is reduced to its approved function only when every
+        # byte outside that function equals the approved source outside its function.
+        found = [item for item in parsed.body if getattr(item, 'name', None) == symbol]
+        require(len(found) == 1 and isinstance(found[0], ast.FunctionDef)
+                and not found[0].decorator_list, 'symbol_scope')
+        response = new.splitlines(keepends=True)
+        require(''.join(response[:found[0].lineno - 1]) == ''.join(lines[:node.lineno - 1])
+                and ''.join(response[found[0].end_lineno:]).rstrip('\n')
+                == ''.join(lines[node.end_lineno:]).rstrip('\n'), 'symbol_scope')
+        new = ''.join(response[found[0].lineno - 1:found[0].end_lineno]).rstrip('\n')
+        parsed = ast.parse(new, feature_version=(3, 11))
     require(len(parsed.body) == 1 and isinstance(parsed.body[0], ast.FunctionDef)
             and parsed.body[0].name == symbol and not parsed.body[0].decorator_list
             and parsed.body[0].lineno == 1
