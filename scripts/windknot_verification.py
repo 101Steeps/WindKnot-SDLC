@@ -223,7 +223,7 @@ def admitted(url, value):
     record, spec = policy.context(repository, scope)
     require(spec['selector'] == policy.LITERAL_SELECTOR, 'unsupported_slice_scope')
     profile = value.get('verification', {})
-    if spec['import_root'] not in ('', '.'):
+    if spec['import_root'] not in ('', '.') or profile.get('kind') == 'python314-unittest-scoped':
         require(profile.get('kind') in ('python311-unittest-nested', 'python314-unittest-nested',
                                         'python314-unittest-nested-linux-windows-skips',
                                         'python314-unittest-scoped')
@@ -697,7 +697,8 @@ def check_profile(value):
     if kind in ('python311-unittest-nested', 'python314-unittest-nested',
                 'python314-unittest-nested-linux-windows-skips', 'python314-unittest-scoped'):
         root = policy.validate_import_root(profile.get('import_root'))
-        require(root not in ('', '.') and isinstance(profile.get('module'), str)
+        require((root not in ('', '.') or kind == 'python314-unittest-scoped')
+                and isinstance(profile.get('module'), str)
                 and profile['module'].isidentifier()
                 and profile.get('source') == (Path(root) / (profile['module'] + '.py')).as_posix(),
                 'nested_verifier_not_approved')
@@ -2667,10 +2668,14 @@ def enrollment_proposal(root, url, runtime, scope=None, local_path=None, python3
         verification.update(kind='python311-unittest-nested', driver_sha256=digest(NESTED_REPOSITORY_DRIVER),
                             **{key: spec[key] for key in ('import_root', 'module', 'source')})
     if python314_inventory is not None:
-        require(proposed_scope is not None and spec['import_root'] not in ('', '.')
+        # A repository-root module is admitted only through the scoped profile.
+        require(proposed_scope is not None
+                and (spec['import_root'] not in ('', '.') or scoped_verification)
                 and isinstance(python314_inventory, dict)
                 and set(python314_inventory) == {'baseline', 'test_ids'}
                 and python314_inventory['baseline'] == baseline, 'test_inventory_not_approved')
+        if spec['import_root'] in ('', '.'):
+            verification.update({key: spec[key] for key in ('import_root', 'module', 'source')})
         ids = python314_inventory['test_ids']
         require(isinstance(ids, list) and ids and all(isinstance(item, str) and 0 < len(item) <= 300 for item in ids)
                 and ids == sorted(set(ids)), 'test_inventory_not_approved')
