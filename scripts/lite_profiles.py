@@ -110,9 +110,10 @@ def replace_symbol(name, before, symbol, edit):
     try:
         parsed = ast.parse(new, feature_version=(3, 11))
         compile(parsed, '<replacement>', 'exec')
-    except (SyntaxError, ValueError, TypeError):
+    except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
         raise ValueError('symbol_scope') from None
-    if len(parsed.body) != 1 or parsed.body[0].lineno != 1:
+    if (len(parsed.body) != 1 or parsed.body[0].lineno != 1
+            or parsed.body[0].end_lineno != len(new.splitlines())):
         # A whole-module response is reduced to its approved function only when every
         # byte outside that function equals the approved source outside its function.
         found = [item for item in parsed.body if getattr(item, 'name', None) == symbol]
@@ -129,7 +130,7 @@ def replace_symbol(name, before, symbol, edit):
         try:
             parsed = ast.parse(new, feature_version=(3, 11))
             compile(parsed, '<replacement>', 'exec')
-        except (SyntaxError, ValueError, TypeError):
+        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
             raise ValueError('symbol_scope') from None
     require(len(parsed.body) == 1 and isinstance(parsed.body[0], ast.FunctionDef)
             and parsed.body[0].name == symbol and not parsed.body[0].decorator_list

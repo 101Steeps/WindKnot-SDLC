@@ -250,6 +250,18 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'symbol_scope'):
             run(module.replace('return value\n', 'return value\\\n'))
 
+        tail = b'def limit(value):\n    return 1\n\n# tail\n'
+        new = 'def limit(value):\n    return 2\n\n# tail\n'
+        self.assertEqual(run(new, tail)['bounds.py'], tail.replace(b'return 1', b'return 2'))
+        for new in ('def limit(value):\n    return 2\n\n# other\n',
+                    'def limit(value):\n    return 2\n\n# tail\n# extra\n',
+                    'def limit(value):\n    return 2\n# tail\n',
+                    'def limit(value):\n    return ' + '-' * 10000 + '1',
+                    'def limit(value):\n    return ' + '-' * 10000 + '1\n\n# tail\n',
+                    'def limit(value):\n    return value' + '.x' * 50000):
+            with self.subTest(new=new[:60]), self.assertRaisesRegex(ValueError, 'symbol_scope'):
+                run(new, tail)
+
     def test_test_only_scope_cannot_include_production(self):
         self.task['profile'] = 'test_only'
         with self.assertRaises(ValueError):
