@@ -15,15 +15,15 @@ SHA256 = re.compile(r'[a-f0-9]{64}')
 CHECK_ID = re.compile(r'[a-z][a-z0-9_-]{0,63}')
 
 TRUSTED_MODULE_SHA256 = {
-    'windknot_verification.py': 'd12fb75d37f4b7e3bdec017255540d1c277d832f586d0411c862736bd4fd9b21',
+    'windknot_verification.py': '85b2fd0f5de830307225bc1ce0225dc15288756175eea7596f7b64e47da27320',
     'lite_hybrid.py': '2a340a65be96fda2daa3555954eb63f86f1e19babe7c8d6455fdb3273e1488ec',
     'lite_literal_acceptance.py': '7bd40294741c996648ba62020e4a8503f593bbd6440ce0eb3402dac4e73763d3',
-    'lite_mission.py': '27de2871beef102515516f7eb3cd8fb95a1c50782a1c8fc8be436524810bc13e',
-    'lite_opencode_consumer.py': 'cdf7f18971684b082ea9283aa6c612b3b0a6efa183c07702cf9ced6dcdc7df20',
+    'lite_mission.py': '0eece46e65fbb6e13ddebdea9348abadd7baf369ab27bed746bb146d3b245315',
+    'lite_opencode_consumer.py': '97c41c42dc77ff64944113eae2390fb716261c96bd0c77306f2923dba2c098c4',
     'lite_opencode_github.py': 'b954c99c8ba27756324f9f85847b475d95bb7829f1282832670e8229cb99dd0e',
     'lite_opencode_policy.py': 'acef929d89e31df54ff8465b005f098e6e2c9c9df088616ff0ec2cf92a753930',
-    'lite_opencode_workflow.py': '4554f1a5e3988cbfefbf3bcc85aaa55e21baaf5003db41b805ecde9c0923df6e',
-    'lite_profiles.py': 'e622fb9c35c8e1ec57ee2f0e050d47570b31a64c3fbefaa76bcb3b8a202c2074',
+    'lite_opencode_workflow.py': '7b9c79a6a2a99cbd5ea34836894b327a7fc6b68c5324dee31eef6d4f72d54116',
+    'lite_profiles.py': '07bc75f68c295b6d8b726165711a4a2628039634838e70383b254320a7f88d67',
     'lite_usage.py': '62d4310d33cfc8a55825ddea54121c45693ee548abb0405aa117c33fae8e63c0',
     'lite_codex_usage.py': '7918570044b3d7773eef3c780bca9d4635c20cee5cfad41640d29b2827d95b91',
     'lite_usage_primitives.py': '52a8a36fa7b9753ce81f5a5d1a68c0335f6b05acfc52b4741b88c416c1e9627f',

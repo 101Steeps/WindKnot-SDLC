@@ -17,6 +17,7 @@ from windknot_store import atomic_json, digest, git
 
 ENGINEER = 'a' * 64
 REVIEWER = 'b' * 64
+FALLBACK = 'c' * 64
 
 
 class StandingMissionAuthorityTests(unittest.TestCase):
@@ -278,6 +279,17 @@ class ScriptedEngineer:
         return {'model': lite.MODEL, 'done': True, 'done_reason': 'stop',
                 'message': {'content': json.dumps(content)},
                 'prompt_eval_count': 10, 'eval_count': 10}
+
+    generate_structured = generate
+
+
+class FallbackEngineer(ScriptedEngineer):
+    identity = {'digest': FALLBACK}
+    model = lite.FALLBACK_MODEL
+
+    def generate(self, prompt, timeout):
+        response = ScriptedEngineer.generate(self, prompt, timeout)
+        return {**response, 'model': lite.FALLBACK_MODEL}
 
     generate_structured = generate
 
@@ -1069,6 +1081,34 @@ class DeliveryIntegrationTests(unittest.TestCase):
         result, run, engineer, reviewer = self.execute([(self.old, wrong), (wrong, self.good)])
         self.assert_delivered(result, run)
         self.assertEqual(engineer.calls, 2)
+
+    def test_fallback_engineer_repairs_after_primary_repair_fails(self):
+        wrong = '[value for value in values if value != 0 and value is not None]'
+        still_wrong = '[value for value in values if value is not None][:1]'
+        fallback = FallbackEngineer([(still_wrong, self.good)])
+        # Without an owner-pinned fallback identity the failed repair stays exhausted.
+        engineer = ScriptedEngineer([(self.old, wrong), (wrong, still_wrong)])
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        result = delivery.progress_issue(run, engineer, ScriptedReviewer(), fallback)
+        self.assertNotEqual(result['status'], 'READY_FOR_INTEGRATION')
+        self.assertEqual(fallback.calls, 0)
+
+    def test_pinned_fallback_engineer_completes_failed_repair(self):
+        wrong = '[value for value in values if value != 0 and value is not None]'
+        still_wrong = '[value for value in values if value is not None][:1]'
+        self.value['fallback_digest'] = FALLBACK
+        self.approve()
+        engineer = ScriptedEngineer([(self.old, wrong), (wrong, still_wrong)])
+        fallback = FallbackEngineer([(still_wrong, self.good)])
+        run = delivery.IssueRun(self.home, self.url, 'synthetic-runtime')
+        result = delivery.progress_issue(run, engineer, ScriptedReviewer(), fallback)
+        self.assert_delivered(result, run)
+        self.assertEqual((engineer.calls, fallback.calls), (2, 1))
+        [results] = [path for path in self.home.rglob('results.json') if path.parent.name.endswith('-fb')]
+        receipt = json.loads(results.read_text(encoding='utf-8'))
+        self.assertEqual([call['model'] for call in receipt['calls']], [lite.FALLBACK_MODEL])
+        self.assertEqual(receipt['tasks'][0]['static'], 'pass')
+        self.assertTrue((results.parent / 'execution.json').is_file())
 
     def test_review_repair_rechecks_and_rereviews(self):
         wrong = self.good + '[:2]'
