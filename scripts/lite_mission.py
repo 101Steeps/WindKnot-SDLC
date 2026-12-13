@@ -18,6 +18,8 @@ from pragmatic_admission import scan
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / '.local/lite'
 MODEL = 'gemma4:12b-it-qat'
+# Optional second local engineer: one executable-repair run after the primary model's repair fails.
+FALLBACK_MODEL = 'bonsai-2:27b'
 OPTIONS = {'temperature': 0.2, 'num_ctx': 8192, 'num_predict': 2048, 'seed': 42}
 
 
@@ -86,7 +88,8 @@ def safe_file(root, name):
 class Ollama:
     accepts_proposal_schema = True
 
-    def __init__(self, endpoint='http://127.0.0.1:11434', *, expected_digest=None, structured_schema=None):
+    def __init__(self, endpoint='http://127.0.0.1:11434', *, expected_digest=None, structured_schema=None,
+                 model=None):
         url = urlsplit(endpoint)
         if (url.scheme != 'http' or url.username or url.password or url.path not in ('', '/')
                 or url.query or url.fragment or not ipaddress.ip_address(url.hostname).is_loopback):
@@ -95,6 +98,9 @@ class Ollama:
         if expected_digest is not None and not re.fullmatch(r'[a-f0-9]{64}', expected_digest):
             raise ValueError('invalid_model_identity')
         self.expected_digest = expected_digest
+        if model is not None and (model not in (MODEL, FALLBACK_MODEL) or expected_digest is None):
+            raise ValueError('invalid_model_identity')
+        self.model = MODEL if model is None else model
         self.structured_schema = structured_schema
         self.identity = None
 
@@ -127,7 +133,7 @@ class Ollama:
         if self.identity is None or self.expected_digest is not None:
             version = self.request('GET', '/api/version', timeout=min(5, timeout))
             tags = self.request('GET', '/api/tags', timeout=min(5, timeout))
-            matches = [m for m in tags['models'] if m.get('name') == MODEL
+            matches = [m for m in tags['models'] if m.get('name') == self.model
                        and m.get('digest') and not m.get('remote_host') and not m.get('remote_model')]
             if len(matches) != 1:
                 raise ValueError('local_model_unavailable')
@@ -135,7 +141,7 @@ class Ollama:
         if self.expected_digest is not None and self.identity['digest'] != self.expected_digest:
             raise ValueError('model_identity_mismatch')
         return self.request('POST', '/api/chat', {
-            'model': MODEL, 'think': False, 'stream': False,
+            'model': self.model, 'think': False, 'stream': False,
             'messages': [{'role': 'user', 'content': prompt}],
             'options': OPTIONS, **formatting}, timeout)
 

@@ -295,6 +295,8 @@ def validate_tasks(policy):
                     'review_repair', 'executable_repair'} and task['requirement'] and task['required_checks'])
         if task['route'] == 'local_model':
             require(task.get('cloud_implementation_authorised', False) is False and 'registration' not in task)
+            require('model' not in task or (task['model'] == core.FALLBACK_MODEL
+                                            and task['stage'] == 'executable_repair'), 'invalid_model_identity')
         else:
             registration = task['registration']
             require(registration['origin'] in {'cloud_model', 'human', 'reused_artifact', 'unknown', 'deterministic'} and
@@ -564,7 +566,7 @@ def reconstruct(out, policy, receipt, base, initial):
             require(IDENTIFIER.fullmatch(call['id']), 'unattributed_edit')
             response_path = out / (call['id'] + '.response.json')
             require(item['origin'] == 'local_model' and call['status'] == 'static_candidate' and
-                    call['task_id'] == task['id'] and call['model'] == core.MODEL and
+                    call['task_id'] == task['id'] and call['model'] == task.get('model', core.MODEL) and
                     item['response_sha256'] == call['response_sha256'], 'unattributed_edit')
         else:
             response_path = out / (task['id'] + '.registered.json')
@@ -768,8 +770,10 @@ def dispatch(out, receipt, task, client, files, started, inherited_elapsed, feed
             and modified and all(scope['role'] == 'production' and scope.get('symbols') for scope in modified)):
         prompt = task_prompt(task, files, repair_feedback(feedback) if feedback else feedback, excerpts=True)
     require(len(prompt.encode()) <= limit, 'context_too_large')
+    model = task.get('model', core.MODEL)
+    require(getattr(client, 'model', core.MODEL) == model, 'model_identity_mismatch')
     call = {'id': attempt, 'task_id': task['id'], 'stage': task['stage'] if not feedback else 'static_repair',
-            'model': core.MODEL, 'options': core.OPTIONS, 'think': False,
+            'model': model, 'options': core.OPTIONS, 'think': False,
             'prompt_sha256': digest(prompt.encode()), 'status': 'dispatching',
             'started_at_utc': datetime.now(timezone.utc).isoformat()}
     receipt['calls'].append(call)
@@ -796,7 +800,7 @@ def dispatch(out, receipt, task, client, files, started, inherited_elapsed, feed
             content = message['content'].encode()
             call['response_sha256'] = digest(content)
             (out / (attempt + '.response.json')).write_bytes(content)
-        require(response.get('model') == core.MODEL and response.get('done') is True and
+        require(response.get('model') == model and response.get('done') is True and
                 call['completion_reason'] == 'stop', 'generation_limit')
         require('response_sha256' in call, 'invalid_proposal')
         return call, content

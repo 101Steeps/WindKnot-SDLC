@@ -21,7 +21,7 @@ IMAGE = 'sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 GIT_IMAGE = 'sha256:acb7243cabea678dc927ec9020c633d3d82b37b86b1bbcd49dd3f95f6b77ba89'
 PY314_REPOSITORY_IMAGE = 'sha256:f0280f6299789bf8b54c1917011c2fc408531897e58d1fddca3bcd08eb1e1699'
 MAX_BASELINE_RED_ATTEMPTS = 2
-PHASES = ('implementation', 'tests', 'repair')
+PHASES = ('implementation', 'tests', 'repair', 'fallback')
 DOCKER = 'docker'
 DOCKER_HOST = None
 DOCKER_CONFIG = None
@@ -156,7 +156,19 @@ class ConsumerTask:
                                        'driver': lite.sha(self.driver), 'image': IMAGE}))
 
     def run_id(self, phase):
-        return self.proposal + '-' + ('impl' if phase == 'implementation' else phase)
+        return self.proposal + '-' + {'implementation': 'impl', 'fallback': 'fb'}.get(phase, phase)
+
+    def fallback_enabled(self):
+        return (getattr(self, 'fallback_digest', None) is not None
+                or getattr(self, 'fallback_client', None) is not None)
+
+    def fallback_failure(self, parent):
+        """Failure evidence handed to the fallback: the failed repair, or the checks a static repair left."""
+        if parent.get('execution') == 'executable_fail':
+            return 'repair', parent, parent['tasks'][0]['id']
+        tests = lite.resume(self.run_id('tests'))
+        require(parent['candidate_sha256'] == tests['candidate_sha256'], 'fallback_parent_changed')
+        return 'check', tests, self.run_id('tests')
 
     def policy(self, phase, parent):
         run = self.run_id(phase)
@@ -169,10 +181,13 @@ class ConsumerTask:
                                  {p: data['sha256'] for p, data in inputs.items()})[name]}
         task = {'id': run, 'route': 'local_model', 'profile': 'test_only' if test_stage else 'bounded_functional',
                 'stage': {'implementation': 'implementation', 'tests': 'test_authorship',
-                          'repair': 'executable_repair'}[phase],
+                          'repair': 'executable_repair', 'fallback': 'executable_repair'}[phase],
                 'requirement': self.spec['test_requirement' if test_stage else 'requirement'],
                 'allowed_edits': {name: scope},
-                'required_checks': [self.run_id('red'), self.run_id('repair' if phase == 'repair' else 'check')]}
+                'required_checks': [self.run_id('red'),
+                                    self.run_id(phase if phase in ('repair', 'fallback') else 'check')]}
+        if phase == 'fallback':
+            task['model'] = lite.FALLBACK_MODEL
         if test_stage:
             task['allowed_imports'] = ['unittest', self.spec['module']]
         else:
@@ -190,15 +205,17 @@ class ConsumerTask:
             result['attempts_per_task'] = self.spec['attempts_per_task']
         if parent:
             result['parent'] = {key: parent[key] for key in ('run_id', 'candidate_sha256')}
-        if phase == 'repair':
-            proof_path = safe(self.directory / 'check.acceptance.json')
-            failure = read_execution(proof_path, parent, self.root)
-            stderr_path = safe(self.directory / f"check.{failure['stderr_sha256']}.stderr.txt")
+        if phase in ('repair', 'fallback'):
+            name, failed, parent_task = (('check', parent, self.run_id('tests')) if phase == 'repair'
+                                         else self.fallback_failure(parent))
+            proof_path = safe(self.directory / f'{name}.acceptance.json')
+            failure = read_execution(proof_path, failed, self.root)
+            stderr_path = safe(self.directory / f"{name}.{failure['stderr_sha256']}.stderr.txt")
             stderr = stderr_path.read_bytes()
             require(len(stderr) <= 65536 and lite.sha(stderr) == failure['stderr_sha256'],
                     'unbound_verification_failure_details')
             case_failure = failure_details(stderr, self.selector)
-            task.update(parent_task_id=self.run_id('tests'),
+            task.update(parent_task_id=parent_task,
                         failure='The candidate failed the authorized offline checks. Satisfy the stated '
                                 'behaviour and preserve compatibility. Do not change the regression. '
                                 'Exact failing approved case (JSON): ' +
@@ -228,7 +245,8 @@ class ConsumerTask:
         state['attempts_this_run'] = state.pop('attempts')
         state['attempts_total'] = receipt['consumed_calls']
         state['integration_ready'] = False
-        state['next_action'] = next_action(phase, receipt['status'], receipt['execution'])
+        state['next_action'] = next_action(phase, receipt['status'], receipt['execution'],
+                                           self.fallback_enabled())
         if receipt['execution'] in ('executable_pass', 'executable_fail'):
             self.verify_acceptance(phase, receipt)
             state['acceptance'] = {'baseline': 'expected_assertion_failure',
@@ -281,7 +299,12 @@ class ConsumerTask:
         require(path.read_bytes() == raw, 'contract_changed')
         expected = getattr(self, 'engineer_digest', None)
         client = getattr(self, 'client', None)
-        if client is None and expected is not None:
+        if phase == 'fallback':
+            require(self.fallback_enabled(), 'fallback_not_configured')
+            client = getattr(self, 'fallback_client', None)
+            if client is None:
+                client = lite.Ollama(expected_digest=self.fallback_digest, model=lite.FALLBACK_MODEL)
+        elif client is None and expected is not None:
             client = lite.Ollama(expected_digest=expected)
         lite.run(path, run, client)
 
@@ -564,12 +587,12 @@ class ConsumerTask:
 
     def progress(self):
         self.directory.mkdir(parents=True, exist_ok=True)
-        for _ in range(6):
+        for _ in range(8):
             if self.local_policy:
                 local.admission(self.proposal)
             phase, receipt = self.current()
             action = next_action(phase, receipt['status'] if receipt else None,
-                                 receipt['execution'] if receipt else None)
+                                 receipt['execution'] if receipt else None, self.fallback_enabled())
             if action in ('complete', 'blocked'):
                 break
             if action == 'validate':
@@ -577,8 +600,8 @@ class ConsumerTask:
                     self.evaluate(phase, receipt, red=True)
                 self.evaluate(phase, receipt)
             else:
-                self.start({'implement': 'implementation', 'author_tests': 'tests', 'repair': 'repair'}[action],
-                           receipt)
+                self.start({'implement': 'implementation', 'author_tests': 'tests', 'repair': 'repair',
+                            'fallback': 'fallback'}[action], receipt)
         return self.status()
 
 

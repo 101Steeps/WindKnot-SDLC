@@ -65,6 +65,10 @@ def validate_capability(value, runtime):
                 'invalid_mission_identity')
     require(re.fullmatch(r'[a-f0-9]{64}', value.get('engineer_digest', '')) is not None,
             'engineer_identity_missing')
+    require('fallback_digest' not in value
+            or (isinstance(value['fallback_digest'], str)
+                and re.fullmatch(r'[a-f0-9]{64}', value['fallback_digest']) is not None),
+            'invalid_fallback_identity')
     require(isinstance(value.get('registries'), dict)
             and set(value['registries']) == {'github', 'roots', 'policies'},
             'invalid_consumer_registries')
@@ -2090,12 +2094,12 @@ def python314_inventory_preflight(run, value, admission):
     require(code == 0, 'test_inventory_preflight_failed')
 
 
-def progress_issue(run, implementation_client=None, reviewer_client=None):
+def progress_issue(run, implementation_client=None, reviewer_client=None, fallback_client=None):
     with lock(consumer.safe(run.home / 'state/consumer.lock'), 'consumer_busy'):
-        return _progress_issue_locked(run, implementation_client, reviewer_client)
+        return _progress_issue_locked(run, implementation_client, reviewer_client, fallback_client)
 
 
-def _progress_issue_locked(run, implementation_client=None, reviewer_client=None):
+def _progress_issue_locked(run, implementation_client=None, reviewer_client=None, fallback_client=None):
     """Finite deterministic issue driver. Dependency injection is used only by tests."""
     value, fingerprint = capability(run.home, run.runtime)
     run.require_active(value)
@@ -2145,6 +2149,9 @@ def _progress_issue_locked(run, implementation_client=None, reviewer_client=None
                 task.symbol_replacement = value['verification'].get('symbol_replacement') is True
                 task.engineer_digest = value['engineer_digest']
                 task.client = implementation_client
+                # The owner-pinned fallback engineer serves local dispatch only, never scripted clients.
+                task.fallback_digest = value.get('fallback_digest') if implementation_client is None else None
+                task.fallback_client = fallback_client if 'fallback_digest' in value else None
                 task.selector['comparison'] = 'type_sensitive'
                 state.update(stage='focused', proposal=task.proposal)
                 atomic_json(run.directory / 'state.json', state)
@@ -2160,7 +2167,7 @@ def _progress_issue_locked(run, implementation_client=None, reviewer_client=None
                 state['stage'] = 'repository'
                 files, verification = ordinary_checks(task, receipt, value, admission['baseline'])
                 if 'failure' in verification:
-                    require(phase != 'repair', 'executable_repair_exhausted')
+                    require(phase not in ('repair', 'fallback'), 'executable_repair_exhausted')
                     receipt = repository_repair(
                         task, receipt, verification, implementation_client or
                         lite.Ollama(expected_digest=value['engineer_digest']))
