@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from contextlib import redirect_stderr
@@ -503,11 +504,20 @@ class ConsumerRouting(unittest.TestCase):
         self.assertNotIn('private marker', prompt)
         artifact = {'task_id': contract['id'], 'status': 'proposal', 'edits': [{
             'path': 'module.py', 'operation': 'replace', 'old': '"private marker"', 'new': '"changed"'}]}
+        # Implementation contracts use symbol replacement: an anchor outside the approved function is refused.
+        self.assertIs(contract['symbol_replacement'], True)
+        symbol_contract = json.loads(json.dumps(contract))
+        symbol_contract['allowed_edits']['module.py']['base_sha256'] = hashlib.sha256(source).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'ambiguous_anchor'):
+            verify_proposal(json.dumps(artifact), symbol_contract, files, symbol_contract['allowed_edits'])
+        # The anchor-replace path keeps full-file scope validation when the prompt is narrowed.
+        del contract['symbol_replacement']
         with self.assertRaisesRegex(ValueError, 'symbol_scope'):
             verify_proposal(json.dumps(artifact), contract, files, contract['allowed_edits'])
         contract = task.policy('tests', {'run_id': 'irrelevant', 'candidate_sha256': 'a' * 64,
                                         'candidate_inventory': {'tests/test_value.py': None}})['tasks'][0]
         contract['prompt_context'] = 'approved_edits'
+        self.assertNotIn('symbol_replacement', contract)   # test authorship still creates whole modules
         self.assertNotIn('private marker', task_prompt(contract, files, ''))
 
     def github_registry(self, **overrides):

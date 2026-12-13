@@ -84,6 +84,8 @@ def safe_file(root, name):
 
 
 class Ollama:
+    accepts_proposal_schema = True
+
     def __init__(self, endpoint='http://127.0.0.1:11434', *, expected_digest=None, structured_schema=None):
         url = urlsplit(endpoint)
         if (url.scheme != 'http' or url.username or url.password or url.path not in ('', '/')
@@ -114,11 +116,11 @@ class Ollama:
     def generate(self, prompt, timeout):
         return self._generate(prompt, timeout)
 
-    def generate_structured(self, prompt, timeout):
+    def generate_structured(self, prompt, timeout, schema=None):
         return self._generate(
             prompt, timeout,
-            format=(self.structured_schema
-                    if self.structured_schema is not None
+            format=(schema if schema is not None
+                    else self.structured_schema if self.structured_schema is not None
                     else 'json'))
 
     def _generate(self, prompt, timeout, **formatting):
