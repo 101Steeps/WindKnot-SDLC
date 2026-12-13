@@ -231,7 +231,12 @@ def proposal(data, task, files, scopes):
                         and statement[0].value.func.value.id == 'self'
                         and statement[0].value.func.attr.startswith('assert'), 'test_mutation_denied')
             if task.get('symbol_replacement') is not True:
-                replacement = base.replace(anchor, edit['new'], 1)
+                new_text = edit['new']
+                if isinstance(new_text, str) and scope['role'] == 'production':
+                    # Terminal newlines belong to the model response, not the source boundary
+                    # (as in replace_symbol): the replacement keeps the anchor's own terminator.
+                    new_text = new_text.rstrip('\n') + '\n' * (len(anchor) - len(anchor.rstrip('\n')))
+                replacement = base.replace(anchor, new_text, 1)
         require(isinstance(replacement, str) and '\r' not in replacement, 'invalid_proposal')
         after = replacement.encode()
         if before is not None and b'\r\n' in before:
@@ -612,6 +617,50 @@ def edit_context(task, files):
     return context
 
 
+STATIC_REPAIR_HINTS = {
+    'no_change': 'The returned code is identical to the current source, so the requirement is still unmet. '
+                 'Change the implementation so it satisfies the requirement.',
+    'symbol_scope': 'Return exactly one complete top-level function with the approved name and nothing else: '
+                    'no imports, constants, other functions or extra module text.',
+    'invalid_proposal': 'Return one JSON object with keys task_id (copied exactly), status "proposal" and edits, '
+                        'where edits is a list of edit objects; leave requested_context empty.',
+    'import_denied': 'Do not add import statements; use only built-in operations and the imports already present.',
+    'generation_limit': 'The previous reply was too long or repetitive. Return only the short JSON proposal.',
+    'ambiguous_anchor': 'The old text must be copied exactly from the current source and occur exactly once.',
+}
+
+
+def repair_feedback(code):
+    """Prompt text for a static repair: the reason code plus one actionable sentence when one is known."""
+    return code + ': ' + STATIC_REPAIR_HINTS[code] if code in STATIC_REPAIR_HINTS else code
+
+
+def proposal_schema(task):
+    """JSON schema for a local proposal, used as the Ollama `format` so malformed envelopes cannot be sampled.
+    It admits only shapes proposal() can accept for this task; proposal() still validates everything."""
+    shapes = []
+    scopes = task['allowed_edits']
+    create = sorted(path for path, scope in scopes.items() if scope['operation'] == 'create')
+    modify = sorted(path for path, scope in scopes.items() if scope['operation'] == 'modify')
+    text = {'type': 'string'}
+    if create:
+        shapes.append({'path': {'type': 'string', 'enum': create}, 'operation': {'type': 'string', 'enum': ['create']},
+                       'content': text})
+    if modify:
+        shape = {'path': {'type': 'string', 'enum': modify}, 'operation': {'type': 'string', 'enum': ['replace']}}
+        if task.get('symbol_replacement') is not True:
+            shape['old'] = text
+        shape['new'] = text
+        shapes.append(shape)
+    items = [{'type': 'object', 'additionalProperties': False, 'required': list(shape), 'properties': shape}
+             for shape in shapes]
+    return {'type': 'object', 'additionalProperties': False, 'required': ['task_id', 'status', 'edits'],
+            'properties': {'task_id': {'type': 'string', 'enum': [task['id']]},
+                           'status': {'type': 'string', 'enum': ['proposal']},
+                           'edits': {'type': 'array', 'minItems': 1, 'maxItems': min(8, len(scopes)),
+                                     'items': items[0] if len(items) == 1 else {'anyOf': items}}}}
+
+
 def task_prompt(task, files, feedback, *, excerpts=False):
     if excerpts or task.get('prompt_context') == 'approved_edits':
         context = edit_context(task, files)
@@ -710,14 +759,14 @@ def reserved_generation(call):
 
 def dispatch(out, receipt, task, client, files, started, inherited_elapsed, feedback):
     attempt = f'a{len(receipt["calls"]) + 1}'
-    prompt = task_prompt(task, files, feedback)
+    prompt = task_prompt(task, files, repair_feedback(feedback) if feedback else feedback)
     # This request has one user message; MCP schemas and planner history are
     # handled in OpenCode and never carried into the engineering request.
     limit = core.OPTIONS['num_ctx'] - core.OPTIONS['num_predict'] - CHAT_TEMPLATE_RESERVE
     modified = [scope for scope in task['allowed_edits'].values() if scope['operation'] == 'modify']
     if (len(prompt.encode()) > limit and task.get('prompt_context') != 'approved_edits'
             and modified and all(scope['role'] == 'production' and scope.get('symbols') for scope in modified)):
-        prompt = task_prompt(task, files, feedback, excerpts=True)
+        prompt = task_prompt(task, files, repair_feedback(feedback) if feedback else feedback, excerpts=True)
     require(len(prompt.encode()) <= limit, 'context_too_large')
     call = {'id': attempt, 'task_id': task['id'], 'stage': task['stage'] if not feedback else 'static_repair',
             'model': core.MODEL, 'options': core.OPTIONS, 'think': False,
@@ -727,8 +776,14 @@ def dispatch(out, receipt, task, client, files, started, inherited_elapsed, feed
     core.save(out, receipt)
     clock = time.monotonic()
     try:
-        generate = getattr(client, 'generate_structured', client.generate)
-        response = generate(prompt, min(120, 900 - inherited_elapsed - (clock - started)))
+        timeout = min(120, 900 - inherited_elapsed - (clock - started))
+        if getattr(client, 'accepts_proposal_schema', False) is True:
+            schema = proposal_schema(task)
+            call['format_sha256'] = digest(json.dumps(schema, sort_keys=True).encode())
+            response = client.generate_structured(prompt, timeout, schema=schema)
+        else:
+            generate = getattr(client, 'generate_structured', client.generate)
+            response = generate(prompt, timeout)
         require(isinstance(response, dict), 'invalid_proposal')
         call.update(usage={key: response[key] for key in (
             'prompt_eval_count', 'prompt_eval_cached_count', 'eval_count', 'total_duration', 'load_duration',

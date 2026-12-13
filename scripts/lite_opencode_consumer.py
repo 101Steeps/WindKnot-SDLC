@@ -177,8 +177,9 @@ class ConsumerTask:
             task['allowed_imports'] = ['unittest', self.spec['module']]
         else:
             scope['symbols'] = [self.spec['symbol']]
-            if getattr(self, 'symbol_replacement', False):
-                task['symbol_replacement'] = True
+            # Implementation and repair edit exactly one approved function, so the harness resolves its
+            # boundaries (replace_symbol) instead of requiring an exact old-text anchor from the model.
+            task['symbol_replacement'] = True
         if self.git_selector or (not test_stage and self.spec['import_root'] not in ('', '.')):
             # All inputs remain verified; prompts contain only approved edits and imports.
             task['prompt_context'] = 'approved_edits'
