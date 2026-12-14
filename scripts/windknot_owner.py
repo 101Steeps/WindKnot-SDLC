@@ -273,7 +273,8 @@ DRAFT_SCHEMA = {
 def repository_path(value):
     """A plain repository-relative path: no absolute paths, parent steps or git internals."""
     path = Path(value)
-    if (not isinstance(value, str) or not value or '\\' in value or ':' in value or path.is_absolute()
+    if (not isinstance(value, str) or not value or '\\' in value or ':' in value
+            or value.startswith('/') or path.is_absolute()
             or any(part in ('..', '.git') for part in path.parts)):
         raise ValueError(f'not a repository path: {value!r}')
     return path.as_posix()
