@@ -154,6 +154,38 @@ class ViewTests(unittest.TestCase):
         self.assertIn('Claude drafts the scope', body)
         self.assertIn('Idle — add a GitHub issue', text([self.model.header()]))
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'pseudo-terminal relay')
+    def test_actions_keep_their_output_and_exit_code_for_later(self):
+        script = 'import sys; print("\\x1b[1mengine says hello\\x1b[0m"); print("blocked: reason"); sys.exit(3)'
+        code, lines = tui.run_in_terminal([sys.executable, '-c', script])
+        self.assertEqual(code, 3)
+        self.assertEqual(lines[-2:], ['engine says hello', 'blocked: reason'])
+        self.model.last_action = {'label': 'run trusted integration · #7', 'exit': 3, 'time': time.time(),
+                                  'lines': lines}
+        self.model.tab = tui.TABS.index('Activity')
+        body = text(self.model.body())
+        self.assertIn('✗ run trusted integration · #7', body)
+        self.assertIn('blocked: reason', body)
+
+    def test_lists_are_readable_and_the_selected_row_is_a_bar(self):
+        self.model.tab = 2
+        body = text(self.model.body())
+        self.assertIn('#7    r', body)
+        screen = tui.Screen.__new__(tui.Screen)
+        screen.stdscr, screen.model = FakeScreen(40, 150), self.model
+        drawn = []
+        screen.styles = type('Styles', (dict,), {'__missing__': lambda self, key: 0})()
+        original = screen.write
+        screen.write = lambda row, line, width, start=0: (drawn.append(line), original(row, line, width, start))
+        screen.draw()
+        self.assertTrue(any(line and all(style == 'row' for _, style in line) and '▸' in ''.join(t for t, _ in line)
+                            for line in drawn))
+
+    def test_empty_approvals_say_what_to_do_next(self):
+        self.model.decisions = []
+        self.model.tab = 1
+        self.assertIn('add a GitHub issue link with n', text(self.model.body()))
+
     def test_history_missions_offer_no_actions(self):
         self.model.tab = 2
         missions = self.model.missions

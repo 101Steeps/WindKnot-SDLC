@@ -194,6 +194,7 @@ class Model:
         self.fingerprint = None
         self.sidebar = True
         self.help = False
+        self.last_action = None
         self.load()
 
     def load(self):
@@ -309,7 +310,7 @@ class Model:
     def enrollment_commit(self):
         stable = (self.runtime.get('stable') or {}).get('selected')
         candidates = self.runtime['releases'].get('candidate', [])
-        return stable or (candidates[-1] if candidates else None)
+        return stable or (candidates[-1] if candidates else None)  # newest prepared candidate
 
     def engine_supports_model_choice(self, commit=None):
         commit = commit or self.enrollment_commit()
@@ -584,12 +585,13 @@ def help_view(model):
 def mission_rows(missions, selected):
     if not missions:
         return [[('  No missions recorded yet.', DIM)]]
-    rows = [cells((' ', 1, PLAIN), ('Issue', 30, DIM), ('Status', 14, DIM), ('Stage', 22, DIM),
+    rows = [cells((' ', 1, PLAIN), ('Issue', 40, DIM), ('Status', 14, DIM), ('Stage', 22, DIM),
                   ('Models', 20, DIM), ('Tokens', 8, DIM), ('Updated', None, DIM))]
     for index, mission in enumerate(missions):
         style, label = status_of(mission)
         marker = '▸' if index == selected else ('●' if mission.get('active') and not mission.get('resolution') else ' ')
-        row = cells((marker, 1, 'select' if index == selected else ACCENT), (issue_label(mission['url']), 30, BOLD if index == selected else PLAIN),
+        name = f"{short_issue(mission['url']):<5} {mission.get('title') or repository_of(mission['url'])}"
+        row = cells((marker, 1, 'select' if index == selected else ACCENT), (name, 40, BOLD if index == selected else PLAIN),
                     (label, 14, style), ((mission.get('stage') or '—').replace('_', ' '), 22, PLAIN),
                     (', '.join(mission['models']) or '—', 20, PLAIN),
                     (number(mission['tokens']['prompt'] + mission['tokens']['output']), 8, PLAIN),
@@ -608,7 +610,12 @@ def missions_view(model):
 def approvals_view(model):
     lines = [heading('Waiting for you'), []]
     if not model.decisions:
-        return lines + [[('  Nothing needs your decision right now.', DIM)]]
+        lines.append([('  Nothing needs your decision right now.', PLAIN)])
+        lines.append([])
+        drafted = [item for item in model.issues if model.owner.draft(item['url'])]
+        hint = (f'  {short_issue(drafted[0]["url"])} has a scope ready: press 4 to review and approve it.' if drafted
+                else '  To start new work, press 4 and add a GitHub issue link with n.')
+        return lines + [[(hint, DIM)]]
     selected = min(model.selected['Approvals'], len(model.decisions) - 1)
     for index, item in enumerate(model.decisions):
         mark = ('>', 'select') if index == selected else (' ', PLAIN)
@@ -755,12 +762,12 @@ def benchmark_lines(model):
                           + ' to compare models here.', DIM)]]
     names = list(bench['models'])
     chosen = {model.current_choice('engineer'): 'E', model.current_choice('fallback'): 'F'}
-    width = 13
+    width = 14
     lines.append([('  ' + (bench.get('source') or ''), DIM)])
     header = [('  ' + 'Problem class'.ljust(34), DIM), ('n'.rjust(4), DIM)]
     for name in names:
         tag = chosen.get(name)
-        label = (bench['models'][name].get('label') or short_model(name))[:width - 4]
+        label = (bench['models'][name].get('label') or short_model(name))[:width - 3]
         header.append(((label + (f' {tag}' if tag else '')).rjust(width), ACCENT if tag else DIM))
     lines.append(header)
 
@@ -784,15 +791,25 @@ def benchmark_lines(model):
                      best='min'))
     lines.append(row('Seconds per task (lower is better)', None, [bench['models'][n].get('seconds') for n in names],
                      best='min', fmt=lambda value: f'{value:.0f}'))
+    sizes = {item['name']: item.get('size') for item in model.installed}
+    lines.append(row('Size in GiB (lower is better)', None,
+                     [sizes[n] / 2 ** 30 if isinstance(sizes.get(n), int) else None for n in names],
+                     best='min', fmt=lambda value: f'{value:.1f}'))
+    loaded = {item['model'] for item in model.models['loaded']}
+    lines.append([('  ' + 'In memory now'.ljust(34), DIM), (''.rjust(4), DIM)] +
+                 [(('● loaded' if name in loaded else '·').rjust(width), OK if name in loaded else DIM) for name in names])
     installed = {item['name'] for item in model.installed}
     lines.append([])
     for name in names:
         note = bench['models'][name].get('best_for')
         if note:
-            lines.append([('  ' + (bench['models'][name].get('label') or name)[:16].ljust(17), BOLD),
-                          (note, PLAIN), ('' if name in installed else '  (not installed)', WARN)])
+            for index, text in enumerate(wrap(note, 92)):
+                lines.append([('  ' + ((bench['models'][name].get('label') or name)[:16] if index == 0 else '')
+                               .ljust(17), BOLD), (text, PLAIN),
+                              ('  (not installed)' if index == 0 and name not in installed else '', WARN)])
     for note in bench.get('notes', []):
-        lines.append([('  • ' + note, DIM)])
+        for index, text in enumerate(wrap(note, 105)):
+            lines.append([('  • ' if index == 0 else '    ', DIM), (text, DIM)])
     lines.append([('  Green marks the best in each row; E and F mark your engineer and fallback.', DIM)])
     return lines
 
@@ -837,6 +854,13 @@ def issues_view(model):
         lines.append(cells(('  ' + label, 20, DIM), (str(value), None, PLAIN)))
     if draft.get('notes'):
         lines.append([('  Check: ' + draft['notes'], WARN)])
+    lines.append([])
+    chosen = {role: model.current_choice(role) for role in owner_files.ROLES}
+    commit = model.enrollment_commit()
+    lines.append([('  Approving uses ', DIM), ('Engineer ', DIM), (chosen['engineer'] or '—', ACCENT),
+                  ('  Fallback ', DIM), (describe_choice('fallback', chosen['fallback']), ACCENT),
+                  ('  Reviewer ', DIM), (describe_choice('reviewer', chosen['reviewer']), ACCENT),
+                  ('  Runtime ', DIM), ((commit or 'none')[:10], ACCENT), ('   (5 Models to change)', DIM)])
     lines.append([('  e edits the draft, p checks it against the repository, a approves it (you confirm with y).',
                    DIM)])
     return lines
@@ -844,6 +868,15 @@ def issues_view(model):
 
 def activity_view(model):
     lines = []
+    last = model.last_action
+    if last:
+        ok = last['exit'] == 0
+        lines += [heading('Last action'), [],
+                  [('  ✓ ' if ok else '  ✗ ', OK if ok else BAD), (last['label'], BOLD),
+                   (f"   exit {last['exit']} · {ago(last['time'])}", DIM)]]
+        lines += [[('    ' + text, BAD if not ok and index == len(last['lines']) - 1 else PLAIN)]
+                  for index, text in enumerate(last['lines'][-30:])]
+        lines.append([])
     if model.runtime['blockers']:
         lines += [heading('Runtime notes'), []]
         for blocker in model.runtime['blockers']:
@@ -859,6 +892,33 @@ def activity_view(model):
     return lines
 
 
+ANSI = __import__('re').compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r')
+
+
+def run_in_terminal(argv):
+    """Run argv on a pseudo-terminal relayed to this one, keeping what it printed.
+
+    The engine asks for confirmation on its own terminal, so it must have one; the relay
+    passes keystrokes through and keeps a copy of the output to show after returning.
+    """
+    import os
+    import pty
+    captured = bytearray()
+
+    def read(fd):
+        data = os.read(fd, 4096)
+        captured.extend(data)
+        del captured[:-65536]
+        return data
+    try:
+        status = pty.spawn(argv, read)
+        code = os.waitstatus_to_exitcode(status)
+    except OSError:
+        code = subprocess.run(argv).returncode
+    text = ANSI.sub('', captured.decode('utf-8', 'replace'))
+    return code, [line.rstrip() for line in text.split('\n') if line.strip()][-60:]
+
+
 class Screen:
     """Thin curses renderer and key loop around Model."""
 
@@ -871,7 +931,8 @@ class Screen:
     @staticmethod
     def colours():
         styles = {PLAIN: curses.A_NORMAL, BOLD: curses.A_BOLD, DIM: curses.A_DIM,
-                  'select': curses.A_BOLD, 'tab': curses.A_REVERSE, 'key': curses.A_REVERSE | curses.A_BOLD}
+                  'select': curses.A_BOLD, 'tab': curses.A_REVERSE, 'key': curses.A_REVERSE | curses.A_BOLD,
+                  'row': curses.A_REVERSE}
         if curses.has_colors():
             curses.start_color()
             curses.use_default_colors()
@@ -884,6 +945,8 @@ class Screen:
             styles['tab'] = curses.color_pair(7)
             curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_WHITE)
             styles['key'] = curses.color_pair(8) | curses.A_BOLD
+            curses.init_pair(9, curses.COLOR_WHITE, curses.COLOR_BLUE)
+            styles['row'] = curses.color_pair(9) | curses.A_BOLD
             styles['select'] = curses.color_pair(4) | curses.A_BOLD
         return {**{ADD: curses.A_NORMAL, DEL: curses.A_NORMAL, OK: curses.A_NORMAL, WARN: curses.A_BOLD,
                    BAD: curses.A_BOLD, ACCENT: curses.A_NORMAL}, **styles}
@@ -927,9 +990,17 @@ class Screen:
         else:
             visible = body[:room]
         for offset, line in enumerate(visible):
-            self.write(4 + offset, [(' ', PLAIN)] + line, main, side)
+            if line and line[0][1] == 'select' and line[0][0].strip() == '▸':
+                # The selected row reads as one bar across the main area.
+                self.write(4 + offset, [(' ' * (main - 1), 'row')], main, side)
+                line = [(' ', 'row')] + [(text, 'row') for text, _ in line]
+            else:
+                line = [(' ', PLAIN)] + line
+            self.write(4 + offset, line, main, side)
         self.write(height - 2, [('─' * width, DIM)], width)
-        footer = [(' ' + model.message + ' ', WARN), ('  ', PLAIN)] if model.message else [(' ', PLAIN)]
+        tone = BAD if model.message and ('exit code' in model.message or 'not ' in model.message) else \
+            OK if model.message and model.message.endswith('done.') else WARN
+        footer = [(' ' + model.message + ' ', tone), ('  ', PLAIN)] if model.message else [(' ', PLAIN)]
         self.write(height - 1, footer + model.footer(), width)
         screen.refresh()
 
@@ -961,6 +1032,11 @@ class Screen:
             self.stdscr.timeout(1000)
         return value.decode('utf-8', 'replace').strip()
 
+    def logged(self, argv):
+        code, lines = run_in_terminal(argv)
+        self.model.last_lines = lines
+        return code
+
     def outside(self, label, work):
         """Leave the full-screen view, run work() in this terminal, then come back."""
         curses.def_prog_mode()
@@ -980,7 +1056,11 @@ class Screen:
             pass
         curses.reset_prog_mode()
         self.stdscr.clear()
-        self.model.message = f'{label.capitalize()}: ' + ('done.' if result == 0 else f'exit code {result}.')
+        self.model.last_action = {'label': label, 'exit': result, 'time': time.time(),
+                                  'lines': getattr(self.model, 'last_lines', None) or []}
+        self.model.last_lines = None
+        self.model.message = f'{label.capitalize()}: ' + (
+            'done.' if result == 0 else f'exit code {result} — output kept in 6 Activity.')
         self.model.refresh_if_changed(force=True)
         return result
 
@@ -1062,7 +1142,7 @@ class Screen:
                 model.message = 'Cancelled.'
                 return True
             label = ('check the scope' if char == 'p' else 'approve the mission') + f' · {target}'
-            self.outside(label, lambda: subprocess.run(argv).returncode)
+            self.outside(label, lambda: self.logged(argv))
         return True
 
     def act(self, action):
@@ -1077,22 +1157,7 @@ class Screen:
             model.message = 'Cancelled.'
             return
         argv = command_for(model.home, decision, action)
-        curses.def_prog_mode()
-        curses.endwin()
-        print(f'\n── WindKnot: {label} · {target} ──\n', flush=True)
-        try:
-            result = subprocess.run(argv).returncode
-        except KeyboardInterrupt:
-            result = 130
-        print(f'\n── finished with exit code {result} ──', flush=True)
-        try:
-            input('Press Enter to return to WindKnot… ')
-        except (EOFError, KeyboardInterrupt):
-            pass
-        curses.reset_prog_mode()
-        self.stdscr.clear()
-        model.message = f'{label.capitalize()}: ' + ('done.' if result == 0 else f'exit code {result}; see output above.')
-        model.refresh_if_changed(force=True)
+        self.outside(f'{label} · {target}', lambda: self.logged(argv))
 
     def run(self):
         keys = {ord(ACTIONS[name][0]): name for name in ACTIONS}

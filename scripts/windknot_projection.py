@@ -150,7 +150,10 @@ class Projection:
         for channel in ('stable', 'candidate', 'development'):
             directory = self.home / 'releases' / channel
             if directory.is_dir():
-                releases[channel] = sorted(path.name for path in directory.iterdir() if path.is_dir())
+                # Oldest first, by when each release was prepared, so [-1] is the newest.
+                releases[channel] = [path.name for path in sorted(
+                    (path for path in directory.iterdir() if path.is_dir() and not path.name.startswith('.')),
+                    key=lambda path: (path.stat().st_mtime, path.name))]
         sessions = {}
         for path in sorted((self.home / 'sessions').glob('*.json')):
             sessions[path.stem] = read_json(path, {'state': 'unreadable'})

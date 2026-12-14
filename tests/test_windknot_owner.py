@@ -262,6 +262,8 @@ class ViewTests(unittest.TestCase):
         self.model.load()
         body = text(self.model.body())
         self.assertIn('Gemma E', body)
+        self.assertIn('Size in GiB', body)
+        self.assertIn('In memory now', body)
         self.assertIn('Fixes', body)
         self.assertIn('Cloud review sends the approved issue', body)
 
@@ -283,6 +285,8 @@ class ViewTests(unittest.TestCase):
         self.assertIn('pkg/text.py :: clip', body)
         self.assertIn('must be "a..."', body)
         self.assertIn('Check: Check widths.', body)
+        self.assertIn('Approving uses Engineer gemma4:12b-it-qat', body)
+        self.assertIn('Runtime 7777777777', body)
         self.assertIn(' d  draft with Claude', text([self.model.footer()]))
 
 
