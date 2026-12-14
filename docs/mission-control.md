@@ -1,65 +1,68 @@
-# Mission Control (#45) and the `windknot` launcher (#11)
+# WindKnot in the terminal (#45 Mission Control, #11 launcher)
 
-Mission Control is a local, owner-facing view of WindKnot's authoritative state: the runtime and channel, models, missions, evidence, and the decisions waiting for the owner. It is a presentation layer and a trusted owner-interaction layer, not an orchestrator. The engine, the CLI and Mission Control read the same files, and Mission Control keeps no workflow state of its own.
+Type `windknot` in PowerShell and WindKnot opens full-screen in that terminal. It shows:
+- what is running;
+- which model fills each role;
+- what each mission did, call by call;
+- what is waiting for you.
 
-## Phase 0 compatibility spikes (14 December 2026)
+From there you act on decisions directly. The terminal UI is a presentation layer and an owner-interaction layer, not an orchestrator: it reads the files the engine writes and runs the installation's own engine commands for actions.
 
-All observations were made read-only against the installed software on the owner's Windows 11 machine with WSL 2.
+## Start it
 
-### S1. OpenCode Desktop 2.4.2 panel surface
+On Windows, once:
 
-| Surface | Status in 2.4.2 | Use |
-|---|---|---|
-| Built-in browser pane | Supported. It is a sandboxed Electron `WebContentsView` with `contextIsolation`, `sandbox`, no node integration and no devtools. It loads pages through the connected server's proxy ("localhost means that server, not the desktop"). | **Primary surface.** Mission Control is served on loopback and opened in the pane. |
-| Desktop GUI plugins (`./gui-experimental`, `@opencode/plugin/gui`: `Plugin.define`, `PluginEmbed`, `createTab`) | Experimental | Optional convenience only. Issue #45 forbids depending on experimental APIs for core behaviour. |
-| `opencode://` deep links | Registered, but the routes are renderer-internal with no documented browser route | Not used |
-| MCP and the authenticated OpenAPI server | Supported (see `docs/opencode-live-startup.md`) | Coordinator read and proposal tools, plus a `windknot_open` tool that returns the Mission Control URL |
-
-**Decision.** Mission Control is a standard-library loopback web application. In OpenCode it opens in the built-in browser pane. Outside OpenCode, or as a fallback, it opens as an Edge app window (`msedge --app=…`).
-
-**Security consequence.** OpenCode lets the agent operate the browser pane, as its "the agent used it" passkey notices show. Mission Control must therefore assume an agent can read its pages and click its buttons. The pane therefore only ever receives the read token. State-changing actions require the owner token, which exists only in the separate `windknot` window (S2).
-
-### S2. Owner consent
-
-Windows Hello is available (`UserConsentVerifier` and `KeyCredentialManager` are both supported), but the owner chose not to use it on 14 December 2026. Being logged in to Windows counts as owner presence. Agent-originated approvals are prevented by separating capabilities:
-
-- **Read token.** Used by the OpenCode browser pane and MCP tools. It allows reads and proposal preparation only.
-- **Owner token.** Exists only in the Mission Control desktop window launched by `windknot` (an Edge `--app` window that agents cannot drive). It is passed once through a one-time bootstrap code exchanged for an `HttpOnly`, `SameSite=Strict` cookie, and never appears in URLs, MCP output or OpenCode.
-- **Owner actions** send the exact displayed digest and a one-time nonce. The server recomputes the canonical digest, and the engine records `approval_provenance.kind = owner_gui`.
-
-### S3. Windows ↔ WSL bridge
-
-- WSL runs in `networkingMode=mirrored`. A server bound to `127.0.0.1` inside WSL was reached from Windows PowerShell at the same address and port.
-- A service started with `Start-Process -WindowStyle Hidden wsl.exe -d Ubuntu --exec …` kept serving after the launching PowerShell exited, and was stopped cleanly.
-
-**Consequence.** On Windows, loopback is reachable by every local process and user. Mission Control therefore binds only to `127.0.0.1` and requires a per-launch 256-bit token. It pins the `Host` and `Origin` headers, sends no CORS headers, and uses double-submit CSRF protection on every POST. Owner authority additionally requires the owner cookie, which only the `windknot` window holds.
-
-## Threat model summary
-
-| Threat | Control |
-|---|---|
-| Agent reads Mission Control (browser pane or MCP) | Allowed. All reads are side-effect free and redact private paths. |
-| Agent clicks or POSTs an action through the OpenCode pane or MCP | Rejected: they hold only the read token. Owner actions need the owner cookie from the `windknot` window |
-| Replay of an earlier approval | One-time server nonce, `issued_at` window, and the engine records consumed nonces |
-| Stale or edited proposal | The server recomputes the canonical digest; a mismatch is rejected and edits invalidate earlier approvals |
-| Cross-origin page targets the loopback port | `Host`/`Origin` pinning, no CORS, CSRF token and a cookie set with `SameSite=Strict` |
-| A same-user process with shell access | Out of scope, as for the existing terminal route; local agents get no shell or file write outside admitted scope |
-| Server or engine interrupted mid-approval | Fails closed and grants nothing; the terminal route stays available |
-
-## Using Mission Control (read-only, Phase 2)
-
-```sh
-<install>/bin/windknot gui            # prints a one-time link; open it in a browser
-<install>/bin/windknot api missions   # the same projections as JSON
+```powershell
+# From a WindKnot checkout on Windows, or via \\wsl.localhost\Ubuntu\…:
+.\scripts\Install-WindKnotTerminal.ps1 -InstallRoot /home/<you>/<windknot-install>
 ```
 
-`windknot gui` serves Mission Control on `127.0.0.1` with a random port and prints a one-time bootstrap link. The link is exchanged for an `HttpOnly`, `SameSite=Strict` session cookie and can't be reused. With WSL mirrored networking, the same link opens from a Windows browser or from OpenCode's built-in browser pane.
+Then, in any new PowerShell window:
 
-The read-only release shows:
+```powershell
+windknot                     # opens the terminal UI
+windknot run-status <url> …  # any other argument goes to the WSL installation's windknot command
+```
 
-- **Overview:** pending decisions, missions in progress, local token use, configured models by role (engineer, fallback engineer, reviewer, OpenCode planner) with their installed and loaded state, runtime channel, and blockers with plain-language explanations.
-- **Approvals:** every decision the engine is waiting on, derived only from recorded state. The buttons stay disabled until the owner-action phase.
-- **Missions:** each issue with its scope, status, stage, models and tokens. Opening one shows the run timeline (model, tokens and time per call), gates and evidence, review findings with their executable-check outcome, trusted integration results and the candidate diff.
-- **Activity:** runtime lifecycle events.
+The script adds a `windknot` function between marker lines in your PowerShell profile, after backing up the profile. Run it again to update the function, or pass `-Remove` to delete it. Inside PowerShell the function takes precedence over an older Windows `windknot.cmd`, which remains available under that name.
 
-The view refreshes when recorded state changes. Projections take no locks, write nothing, start no inference, and redact the installation and home paths.
+On Linux or inside WSL, `<install>/bin/windknot` with no arguments opens the same UI. `windknot api runtime|models|missions|mission <id>|decisions|events` prints the same data as JSON.
+
+## What you see
+
+| View (key) | Contents |
+|---|---|
+| **1 Overview** | Decisions waiting; each model role (engineer, fallback engineer, reviewer, OpenCode planner) with whether it is installed or loaded; Ollama version; runtime channel; blockers in plain language; recent missions |
+| **2 Approvals** | Every decision the engine is waiting on, with the keys that act on it |
+| **3 Missions** | Every issue with status, stage, models, tokens and age. `●` marks the active mission. **Enter** opens the run timeline (model, tokens and time per call), gates and evidence, review findings with their executable-check outcome, trusted integration results and the coloured diff |
+| **4 Activity** | Runtime lifecycle events |
+
+The screen refreshes when recorded state changes. Reading takes no locks, writes nothing, starts no inference and redacts private paths.
+
+## Acting on decisions
+
+The engine acts only on the **active mission**, the one whose capability the owner policy currently pins. Earlier missions are history and offer no actions.
+
+| Key | Action | Engine command |
+|---|---|---|
+| `g` | start the approved mission | `run` |
+| `i` | run the trusted integration check | `integrate --execute-trusted-integration` |
+| `a` | accept the verified change | `resolve --resolution accepted` |
+| `x` | abandon the mission | `resolve --resolution abandoned` |
+
+An action leaves the full-screen view and runs the installation's own `windknot` command in the same terminal, with the mission's recorded runtime commit. The engine prints the exact decision and its digest and asks: *Approve this decision? Type y*. Starting a run or integration check asks for `y` in the UI first. Press **Enter** afterwards to return.
+
+## Why the terminal is the owner channel
+
+The owner decided on 14 December 2026 that being logged in counts as owner presence: no Windows Hello and no typed hashes. Authority still rests on two properties the engine already enforces:
+
+1. **Digest binding.** The engine recomputes the decision, binds the confirmation to its digest, and rechecks state before writing. A stale or changed decision is rejected.
+2. **The owner's terminal.** Confirmation is read from the controlling terminal (`/dev/tty`) and refused without one. Agents run through non-interactive tool calls and cannot type into it.
+
+Typing the full 64-character hash added attention, not binding, so it was replaced with `y`.
+
+## Earlier compatibility spikes (14 December 2026)
+
+- **OpenCode Desktop 2.4.2.** Real GUI plugin panels exist only as an experimental API, which #45 forbids depending on. The built-in browser pane is stable but agent-drivable. The owner chose the terminal instead.
+- **Windows Hello.** Available, but declined by the owner as unnecessary.
+- **WSL bridge.** `wsl.exe -d Ubuntu --exec …` from PowerShell reaches the WSL installation. Mirrored networking also shares loopback, although the terminal design no longer needs it.

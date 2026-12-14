@@ -3370,10 +3370,12 @@ def interactive_confirmation(capability_hash):
     require(sys.stdin.isatty() and sys.stdout.isatty(), 'interactive_owner_terminal_required')
     with open('/dev/tty', 'r', encoding='utf-8') as terminal_in, \
             open('/dev/tty', 'w', encoding='utf-8') as terminal_out:
-        terminal_out.write('\nType APPROVE ' + capability_hash + ' to grant the displayed capability; '
-                           'anything else denies: ')
+        # The engine binds the decision to this exact digest; the owner confirms it on
+        # their own terminal, which agents cannot type into.
+        terminal_out.write('\nDecision sha256: ' + capability_hash +
+                           '\nApprove this decision? Type y to approve; anything else denies: ')
         terminal_out.flush()
-        return terminal_in.readline().strip() == 'APPROVE ' + capability_hash
+        return terminal_in.readline().strip().lower() in ('y', 'yes')
 
 
 def proposed_scope(args):

@@ -835,24 +835,22 @@ def main():
     api.add_argument('resource', choices=('runtime', 'models', 'missions', 'mission', 'decisions', 'events'))
     api.add_argument('mission', nargs='?')
     api.add_argument('--install-root', type=Path)
-    gui = commands.add_parser('gui')
-    gui.add_argument('--install-root', type=Path)
-    gui.add_argument('--port', type=int, default=0)
+    tui = commands.add_parser('tui')
+    tui.add_argument('--install-root', type=Path)
     standing = commands.add_parser('standing-policy-approve')
     standing.add_argument('--candidate', required=True, metavar='COMMIT')
     standing.add_argument('--standing-policy', required=True, type=Path)
     args = parser.parse_args()
     home = Path(__file__).resolve().parents[1]
-    if args.command in ('api', 'gui'):
+    if args.command in ('api', 'tui'):
         # Read-only projections: no locks, no inference, no state changes.
         root = args.install_root or home
         if not root.is_absolute() or not (root / 'install.json').is_file():
             print('WindKnot blocked: install_root_invalid', file=sys.stderr)
             return 1
-        if args.command == 'gui':
-            from windknot_mission_control import serve
-            serve(root, args.port)
-            return 0
+        if args.command == 'tui':
+            from windknot_tui import main as tui
+            return tui(root)
         from windknot_projection import Projection
         projection = Projection(root)
         value = (projection.mission(args.mission or '') if args.resource == 'mission'

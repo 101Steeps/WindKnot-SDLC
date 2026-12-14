@@ -4,11 +4,14 @@ Nothing here takes locks, writes files, dispatches inference or contacts the net
 apart from loopback GETs to Ollama's metadata endpoints. Every value is what the
 engine recorded; projections never infer progress from agent claims.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import urllib.request
+
+from windknot_store import encode
 
 SCHEMA = 1
 SHA = re.compile(r'[a-f0-9]{64}')
@@ -86,10 +89,35 @@ def model_names():
             if isinstance(item, dict)}
 
 
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 class Projection:
     def __init__(self, home):
         self.home = Path(home)
         self.redact = Redactor(self.home)
+
+    def active_capability(self):
+        """The capability the owner policy currently pins; only its mission can act."""
+        policy = read_json(self.home / 'policy.json') or {}
+        try:
+            data = (self.home / 'consumer.json').read_bytes()
+        except OSError:
+            return None
+        if not read_json(self.home / 'consumer.json') or sha256(data) != policy.get('consumer_sha256'):
+            return None
+        return policy['consumer_sha256']
+
+    def runtime_commits(self):
+        """Map runtime snapshot identities (source_sha256) to channel and commit."""
+        result = {}
+        for inventory in sorted((self.home / 'releases').glob('*/*/inventory.json')):
+            value = read_json(inventory)
+            if isinstance(value, dict):
+                result[sha256(encode(value))] = {'channel': inventory.parent.parent.name,
+                                                   'commit': inventory.parent.name}
+        return result
 
     # ---- runtime -------------------------------------------------------------------
     def runtime(self):
@@ -248,11 +276,13 @@ class Projection:
         return sorted(path.name for path in (self.home / 'state' / 'issues').glob('*')
                       if path.is_dir() and SHA.fullmatch(path.name))
 
-    def summary(self, issue_id, enrollments=None):
+    def summary(self, issue_id, enrollments=None, active=None, commits=None):
         directory = self.home / 'state' / 'issues' / issue_id
         state = read_json(directory / 'state.json', {}) or {}
         resolution = read_json(directory / 'resolution.json')
         enrollments = self.enrollments() if enrollments is None else enrollments
+        active = self.active_capability() if active is None else active
+        commits = self.runtime_commits() if commits is None else commits
         enrollment = enrollments.get(state.get('capability_sha256'))
         runs = self.lite_runs(state, enrollment)
         calls = [call for run in runs for call in run['calls']]
@@ -276,12 +306,14 @@ class Projection:
             'models': sorted({call['model'] for call in calls if call['model']}),
             'branch': state.get('branch'), 'commit': state.get('commit'),
             'hybrid_eligible': state.get('hybrid_eligible') is True,
+            'active': bool(active) and state.get('capability_sha256') == active,
+            'runtime': commits.get(state.get('runtime')),
             'updated': updated,
         }
 
     def missions(self):
-        enrollments = self.enrollments()
-        items = [self.summary(issue_id, enrollments) for issue_id in self.issue_ids()]
+        enrollments, active, commits = self.enrollments(), self.active_capability(), self.runtime_commits()
+        items = [self.summary(issue_id, enrollments, active, commits) for issue_id in self.issue_ids()]
         items.sort(key=lambda item: item['updated'] or 0, reverse=True)
         return self.redact({'schema': SCHEMA, 'missions': items})
 
@@ -333,40 +365,54 @@ class Projection:
 
     # ---- decisions -----------------------------------------------------------------
     def decisions(self):
-        """Every pending owner decision, derived only from recorded engine state."""
+        """Every pending owner decision, derived only from recorded engine state.
+
+        The engine acts only on the mission whose capability the owner policy currently
+        pins, so earlier missions are history and offer no actions.
+        """
         items = []
-        for mission in self.missions()['missions']:
+        missions = self.missions()['missions']
+        active = self.active_capability()
+        commits = self.runtime_commits()
+        current = [mission for mission in missions if mission['active']]
+        if active and not current:
+            enrollment = self.enrollments().get(active)
+            capability = read_json(self.home / 'consumer.json') or {}
+            runtime = commits.get(capability.get('runtime'))
+            if enrollment and runtime:
+                items.append({'kind': 'start', 'mission': None, 'url': enrollment['issue_url'],
+                              'runtime': runtime, 'actions': ['run'],
+                              'title': 'Start the approved mission',
+                              'detail': f"Scope {enrollment['source']} is approved; no run has started."})
+        for mission in current:
             status, stage, ref = mission['status'], mission['stage'], mission['id']
-            if mission['resolution']:
+            base = {'mission': ref, 'url': mission['url'], 'runtime': mission['runtime']}
+            if mission['resolution'] or not mission['runtime']:
                 continue
             if status == 'READY_FOR_INTEGRATION' and stage == 'integration_qualified':
-                items.append({'kind': 'resolve', 'mission': ref, 'url': mission['url'],
+                items.append({**base, 'kind': 'resolve', 'actions': ['accept', 'abandon'],
                               'title': 'Accept or abandon the verified change',
                               'detail': f"Branch {mission['branch']} at {(mission['commit'] or '')[:12]} passed "
                                         'every gate, including trusted integration.'})
             elif status in ('READY_FOR_INTEGRATION', 'SCOPED_VERIFIED'):
-                items.append({'kind': 'integrate', 'mission': ref, 'url': mission['url'],
+                items.append({**base, 'kind': 'integrate', 'actions': ['integrate', 'abandon'],
                               'title': 'Run the trusted integration check',
                               'detail': 'The candidate passed review and focused verification; the full suite '
                                         'has not run yet.'})
-            elif status == 'AWAITING_CLOUD_REVIEW':
-                items.append({'kind': 'cloud_review', 'mission': ref, 'url': mission['url'],
-                              'title': 'Submit the cloud review',
-                              'detail': 'The disclosure-bounded review request is ready for the cloud reviewer.'})
-            elif status == 'BLOCKED' and mission['reason'] == 'review_adjudication_required':
-                items.append({'kind': 'adjudicate', 'mission': ref, 'url': mission['url'],
-                              'title': 'Adjudicate a review dispute', 'detail': mission['explanation']})
+            elif status in ('pending', 'approved'):
+                items.append({**base, 'kind': 'start', 'actions': ['run'],
+                              'title': 'Start the approved mission', 'detail': 'No run has started yet.'})
             elif status == 'BLOCKED' and mission['hybrid_eligible']:
-                items.append({'kind': 'hybrid', 'mission': ref, 'url': mission['url'],
-                              'title': 'Decide on hybrid continuation',
-                              'detail': 'The local models are blocked; a bounded cloud-assisted continuation '
-                                        'is possible.'})
-        for attempt in self.runtime()['qualification_attempts']:
-            if attempt['state'] == 'qualified':
-                items.append({'kind': 'promote', 'commit': attempt['commit'],
-                              'title': f"Promote runtime {attempt['commit'][:12]} to stable",
-                              'detail': 'This runtime passed qualification and awaits owner promotion.'})
-        return {'schema': SCHEMA, 'decisions': items}
+                items.append({**base, 'kind': 'hybrid', 'actions': ['abandon'],
+                              'title': 'Local models are blocked',
+                              'detail': 'A bounded cloud-assisted continuation is possible from the CLI '
+                                        '(hybrid-prepare); otherwise abandon to free the slot.'})
+            elif status == 'BLOCKED':
+                items.append({**base, 'kind': 'blocked', 'actions': ['abandon'],
+                              'title': 'Close the blocked mission',
+                              'detail': (mission['explanation'] or mission['reason'] or 'Blocked.')
+                                        + ' Abandon it to record the outcome and allow the next mission.'})
+        return self.redact({'schema': SCHEMA, 'decisions': items})
 
     # ---- events --------------------------------------------------------------------
     def events(self, limit=50):

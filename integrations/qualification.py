@@ -15,7 +15,7 @@ SHA256 = re.compile(r'[a-f0-9]{64}')
 CHECK_ID = re.compile(r'[a-z][a-z0-9_-]{0,63}')
 
 TRUSTED_MODULE_SHA256 = {
-    'windknot_verification.py': '19a974bdad1424eed8fd04f245560650f86835fc4874590b42d0eddaddd28c83',
+    'windknot_verification.py': '2e012d9a1ddc7614403869d5b784a067bc625572b44acbc35782726a8b8066a1',
     'lite_hybrid.py': '2a340a65be96fda2daa3555954eb63f86f1e19babe7c8d6455fdb3273e1488ec',
     'lite_literal_acceptance.py': '7bd40294741c996648ba62020e4a8503f593bbd6440ce0eb3402dac4e73763d3',
     'lite_mission.py': '0eece46e65fbb6e13ddebdea9348abadd7baf369ab27bed746bb146d3b245315',

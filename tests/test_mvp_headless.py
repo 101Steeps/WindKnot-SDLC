@@ -202,7 +202,7 @@ class ManagedConsumerCliTests(unittest.TestCase):
         import pty
         import select
         import windknot_verification as verification
-        for answer, expected in (('APPROVE ' + 'a' * 64, True), ('no', False)):
+        for answer, expected in (('y', True), ('no', False), ('APPROVE ' + 'a' * 64, False)):
             with self.subTest(expected=expected):
                 pid, master = pty.fork()
                 if pid == 0:
@@ -214,7 +214,7 @@ class ManagedConsumerCliTests(unittest.TestCase):
                 try:
                     ready, _, _ = select.select([master], [], [], 5)
                     self.assertTrue(ready, 'approval prompt timed out')
-                    self.assertIn(b'Type APPROVE', os.read(master, 4096))
+                    self.assertIn(b'Approve this decision?', os.read(master, 4096))
                     os.write(master, (answer + '\n').encode())
                     _, status = os.waitpid(pid, 0)
                     self.assertEqual(os.waitstatus_to_exitcode(status), 0)
