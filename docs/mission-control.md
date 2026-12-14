@@ -30,14 +30,26 @@ On Linux or inside WSL, `<install>/bin/windknot` with no arguments opens the sam
 
 ## What you see
 
+The top line says in plain words what is going on: *WindKnot is working on #45*, *1 decision needs you*, or *Idle — add a GitHub issue to start*. A spinner shows while the engine is running, detected from the process table.
+
+On terminals at least 110 columns wide, a **side panel** on the left is always visible (`s` hides it). It shows:
+- **Active mission:** the issue and title, then its journey: Scope approved → Test written → Fix written → Focused checks pass → Independent review → Full test suite → Your decision. Each step is marked `✓` done, `◉` in progress, `◆` waiting for you, `✗` blocked (with the reason in plain language) or `○` still to come.
+- **Next:** the keys that act on the mission now.
+- **Queue:** issues you have added, and whether each has a scope ready.
+- **Recent:** recently accepted or abandoned missions.
+
 | View (key) | Contents |
 |---|---|
-| **1 Overview** | Decisions waiting; each model role (engineer, fallback engineer, reviewer, OpenCode planner) with whether it is installed or loaded; Ollama version; runtime channel; blockers in plain language; recent missions |
+| **1 Overview** | The active mission's journey on one line, what is stuck or waiting and what you can do; with no mission, a five-step guide to how a change gets made. Also the models in each role and recent missions |
 | **2 Approvals** | Every decision the engine is waiting on, with the keys that act on it |
-| **3 Missions** | Every issue with status, stage, models, tokens and age. `●` marks the active mission. **Enter** opens the run timeline (model, tokens and time per call), gates and evidence, review findings with their executable-check outcome, trusted integration results and the coloured diff |
-| **4 Activity** | Runtime lifecycle events |
+| **3 Missions** | Every issue with status, stage, models, tokens and age. `●` marks the active mission. **Enter** opens the journey, the run timeline (model, tokens and time per call), gates and evidence, review findings with their executable-check outcome, trusted integration results and the coloured diff |
+| **4 Issues** | GitHub issue links you have queued, with title, state, scope draft and mission status. `n` adds a link, `o` sets its local repository folder, `d` has Claude draft the scope (Claude may read the repository but not change it), `e` edits the draft, `p` checks it against the repository, `a` approves it as the next mission |
+| **5 Models** | Per role (engineer, fallback engineer, reviewer): what is approved now and your choice for the next mission (`←→` to change). Reviewer choices include *cloud · Claude* and *cloud · Codex*. Below that is a matrix of your own benchmark results, read from `<install>/owner/benchmarks.json`, which never leaves your machine |
+| **6 Activity** | Runtime notes (such as why nothing is promoted to stable) and lifecycle events |
 
-The screen refreshes when recorded state changes. Reading takes no locks, writes nothing, starts no inference and redacts private paths.
+`?` opens a help screen with the flow, the views and every key.
+
+The screen refreshes when recorded state changes, and every few seconds while the engine is running. Reading takes no locks, starts no inference and redacts private paths. Only your own working files under `<install>/owner/` are written: model choices, the issue list and scope drafts. None of them grants anything. The approval binds model digests and the exact scope.
 
 ## Acting on decisions
 
@@ -49,6 +61,7 @@ The engine acts only on the **active mission**, the one whose capability the own
 | `i` | run the trusted integration check | `integrate --execute-trusted-integration` |
 | `a` | accept the verified change | `resolve --resolution accepted` |
 | `x` | abandon the mission | `resolve --resolution abandoned` |
+| `c` | run the approved Claude review | `claude-review`, then `review-submit` |
 
 An action leaves the full-screen view and runs the installation's own `windknot` command in the same terminal, with the mission's recorded runtime commit. The engine prints the exact decision and its digest and asks: *Approve this decision? Type y*. Starting a run or integration check asks for `y` in the UI first. Press **Enter** afterwards to return.
 

@@ -21,6 +21,77 @@ def text(lines):
     return '\n'.join(''.join(part for part, _ in line) for line in lines)
 
 
+class FakeScreen:
+    """Enough of a curses window to render the UI into a character grid."""
+
+    def __init__(self, height, width):
+        self.height, self.width = height, width
+        self.erase()
+
+    def getmaxyx(self):
+        return self.height, self.width
+
+    def erase(self):
+        self.grid = [[' '] * self.width for _ in range(self.height)]
+
+    def refresh(self):
+        pass
+
+    def addnstr(self, row, column, value, limit, attribute=0):
+        for offset, character in enumerate(value[:limit]):
+            if 0 <= row < self.height and 0 <= column + offset < self.width:
+                self.grid[row][column + offset] = character
+
+    def addstr(self, row, column, value, attribute=0):
+        self.addnstr(row, column, value, len(value))
+
+    def text(self):
+        return '\n'.join(''.join(line).rstrip() for line in self.grid)
+
+
+def render(model, height=40, width=150):
+    screen = tui.Screen.__new__(tui.Screen)
+    screen.stdscr, screen.model = FakeScreen(height, width), model
+    screen.styles = {}
+    screen.styles = type('Styles', (dict,), {'__missing__': lambda self, key: 0})()
+    screen.draw()
+    return screen.stdscr.text()
+
+
+def mission(**values):
+    base = {'url': 'https://github.com/o/r/issues/7', 'status': 'approved', 'stage': None, 'resolution': None,
+            'written': {'tests': False, 'fix': False}, 'review_verdict': None, 'reason': None,
+            'explanation': '', 'review_provider': 'codex'}
+    return {**base, **values}
+
+
+class ProgressTests(unittest.TestCase):
+    def states(self, value, running=False):
+        return [(key, state) for key, _, state, _ in tui.progress(value, running)]
+
+    def test_each_situation_points_at_one_step_in_plain_words(self):
+        self.assertEqual(self.states(mission())[:3], [('approved', 'done'), ('tests', 'waiting'), ('fix', 'todo')])
+        self.assertEqual(tui.progress(mission())[1][3], 'not started — press g')
+        self.assertEqual(self.states(mission(), running=True)[1], ('tests', 'now'))
+        blocked = mission(status='BLOCKED', stage='focused', written={'tests': True, 'fix': True},
+                          reason='focused_execution_blocked', explanation='The candidate failed its focused tests.')
+        steps = tui.progress(blocked)
+        self.assertEqual([(key, state) for key, _, state, _ in steps][3], ('checks', 'blocked'))
+        self.assertEqual(steps[3][3], 'The candidate failed its focused tests.')
+        claude = mission(status='AWAITING_CLOUD_REVIEW', stage='review', written={'tests': True, 'fix': True},
+                         review_provider='claude')
+        self.assertEqual(tui.progress(claude)[4][2:], ('waiting', 'ready for Claude — press c'))
+        self.assertIn('Codex report', tui.progress({**claude, 'review_provider': 'codex'})[4][3])
+        ready = mission(status='READY_FOR_INTEGRATION', stage='delivered', review_verdict='accept')
+        self.assertEqual(self.states(ready)[5], ('integration', 'waiting'))
+        qualified = {**ready, 'stage': 'integration_qualified'}
+        self.assertEqual(self.states(qualified)[-1], ('decision', 'waiting'))
+        self.assertTrue(all(state == 'done' for _, state in self.states({**qualified, 'resolution': 'accepted'})))
+        abandoned = self.states({**blocked, 'resolution': 'abandoned'})
+        self.assertEqual(abandoned[3:], [(key, 'skipped') for key, _ in tui.STEPS[3:]])
+        self.assertEqual(tui.progress(None), [])
+
+
 class ViewTests(unittest.TestCase):
     def setUp(self):
         self.temporary = TemporaryDirectory()
@@ -35,11 +106,14 @@ class ViewTests(unittest.TestCase):
 
     def test_overview_shows_models_runtime_and_waiting_decisions(self):
         body = text(tui.overview_view(self.model))
-        self.assertIn('1 decision waiting for you', body)
+        self.assertIn('◆ You', body)
+        self.assertIn('1 decision needs you', text([self.model.header()]))
         self.assertIn('gemma4:12b-it-qat', body)
         self.assertIn('cloud (codex)', body)
-        self.assertIn('No runtime has been promoted to stable', body)
-        self.assertIn('Ollama unreachable', text([self.model.header()]))
+        self.assertIn('2 runtime notes — see 6 Activity', body)
+        self.model.tab = tui.TABS.index('Activity')
+        self.assertIn('No runtime has been promoted to stable', text(self.model.body()))
+        self.assertIn('Ollama ✗', text([self.model.header()]))
 
     def test_approvals_list_actions_and_footer_offers_their_keys(self):
         self.model.tab = 1
@@ -47,7 +121,38 @@ class ViewTests(unittest.TestCase):
         self.assertIn('Accept or abandon the verified change', body)
         self.assertIn('[a] accept the change', body)
         self.assertIn('[x] abandon the mission', body)
-        self.assertIn('a accept the change', text([self.model.footer()]))
+        self.assertIn(' a  accept the change', text([self.model.footer()]))
+
+    def test_side_panel_shows_the_journey_next_step_queue_and_layout_adapts(self):
+        screen = render(self.model)
+        self.assertIn('ACTIVE MISSION', screen)
+        self.assertIn('◆ Your decision', screen)
+        self.assertIn('NEXT', screen)
+        self.assertIn('QUEUE', screen)
+        self.assertIn('│', screen)
+        narrow = render(self.model, width=100)
+        self.assertNotIn('ACTIVE MISSION', narrow)
+        self.model.sidebar = False
+        self.assertNotIn('ACTIVE MISSION', render(self.model))
+        self.model.help = True
+        self.assertIn('HOW WINDKNOT WORKS', render(self.model))
+        self.assertIn('close help', render(self.model))
+
+    def test_running_mission_hides_its_decision_and_says_so(self):
+        running = [{'operation': 'integrate', 'url': 'https://github.com/o/r/issues/7', 'pid': 1, 'started': 0}]
+        with patch.object(projection_module.Projection, 'running', return_value=running):
+            self.model.load()
+        self.assertEqual(self.model.decisions, [])
+        self.assertIn('running the full suite for #7', text([self.model.header()]))
+        self.assertIn('● running', render(self.model))
+
+    def test_idle_home_explains_how_a_change_gets_made(self):
+        self.model.missions = [dict(item, active=False) for item in self.model.missions]
+        self.model.decisions = []
+        body = text(tui.overview_view(self.model))
+        self.assertIn('This is how a change gets made', body)
+        self.assertIn('Claude drafts the scope', body)
+        self.assertIn('Idle — add a GitHub issue', text([self.model.header()]))
 
     def test_history_missions_offer_no_actions(self):
         self.model.tab = 2

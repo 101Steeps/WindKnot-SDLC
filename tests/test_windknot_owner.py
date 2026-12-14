@@ -283,7 +283,7 @@ class ViewTests(unittest.TestCase):
         self.assertIn('pkg/text.py :: clip', body)
         self.assertIn('must be "a..."', body)
         self.assertIn('Check: Check widths.', body)
-        self.assertIn('d draft with Claude', text([self.model.footer()]))
+        self.assertIn(' d  draft with Claude', text([self.model.footer()]))
 
 
 if __name__ == '__main__':

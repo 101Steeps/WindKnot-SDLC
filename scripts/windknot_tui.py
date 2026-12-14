@@ -80,6 +80,14 @@ def cells(*columns):
     return line
 
 
+def keys(*pairs):
+    """Footer key hints: each key as a chip followed by what it does."""
+    line = []
+    for key, label in pairs:
+        line += [(f' {key} ', 'key'), (f' {label}   ', PLAIN)]
+    return line
+
+
 def heading(text):
     return [(text.upper(), BOLD)]
 
@@ -92,6 +100,83 @@ def command_for(home, item, action):
     runtime = Path(home) / 'bin' / 'windknot_runtime.py'
     return ([sys.executable, '-B', '-E', '-s', str(runtime), arguments[0], item['url'], *arguments[1:],
              '--candidate', item['runtime']['commit'], '--install-root', str(home)])
+
+
+STEPS = (('approved', 'Scope approved'), ('tests', 'Test written'), ('fix', 'Fix written'),
+         ('checks', 'Focused checks pass'), ('review', 'Independent review'),
+         ('integration', 'Full test suite'), ('decision', 'Your decision'))
+ICONS = {'done': ('✓', OK), 'now': ('◉', ACCENT), 'waiting': ('◆', WARN), 'blocked': ('✗', BAD),
+         'todo': ('○', DIM), 'skipped': ('–', DIM)}
+SPINNER = '◐◓◑◒'
+LATER = {'repository', 'review', 'review_repair', 'commit', 'delivered', 'integration_qualified'}
+
+
+def progress(mission, running=False):
+    """Where a mission is, as (key, label, state, note) steps a person can follow."""
+    if not mission:
+        return []
+    status, stage, resolution = mission['status'], mission.get('stage'), mission.get('resolution')
+    written = mission.get('written') or {}
+    reviewed = (mission.get('review_verdict') == 'accept' or stage in ('commit', 'delivered', 'integration_qualified')
+                or status in ('cloud_review_accepted', 'READY_FOR_INTEGRATION'))
+    done = {'approved': True,
+            # The focused test is written before the fix, so a written fix implies it.
+            'tests': written.get('tests') or written.get('fix') or stage in LATER or reviewed,
+            'fix': written.get('fix') or stage in LATER or reviewed,
+            'checks': stage in LATER or reviewed or status in ('AWAITING_CLOUD_REVIEW', 'SCOPED_VERIFIED'),
+            'review': reviewed,
+            'integration': stage == 'integration_qualified',
+            'decision': bool(resolution)}
+    steps, current = [], None
+    for key, label in STEPS:
+        if done[key] and current is None:
+            steps.append((key, label, 'done', None))
+            continue
+        if current is not None:
+            steps.append((key, label, 'skipped' if resolution else 'todo', None))
+            continue
+        current = key
+        if resolution:
+            state, note = 'skipped', f'mission {resolution}'
+        elif status == 'BLOCKED':
+            state, note = 'blocked', mission.get('explanation') or (mission.get('reason') or 'blocked').replace('_', ' ')
+        elif key == 'decision':
+            state, note = 'waiting', 'accept or abandon the change'
+        elif key == 'integration' and not running:
+            state, note = 'waiting', 'run the full suite (i)'
+        elif status == 'AWAITING_CLOUD_REVIEW' and not running:
+            provider = (mission.get('review_provider') or 'cloud').capitalize()
+            state, note = 'waiting', (f'ready for {provider} — press c' if provider == 'Claude'
+                                      else f'waiting for the {provider} report')
+        elif status in ('pending', 'approved') and not running:
+            state, note = 'waiting', 'not started — press g'
+        else:
+            state, note = 'now', 'working…' if running else None
+        steps.append((key, label, state, note))
+    return steps
+
+
+def wrap(text, width):
+    words, lines, line = (text or '').split(), [], ''
+    for word in words:
+        if len(line) + len(word) + (1 if line else 0) > width:
+            if line:
+                lines.append(line)
+            line = word[:width]
+        else:
+            line = f'{line} {word}' if line else word
+    return lines + ([line] if line else [])
+
+
+def short_issue(url):
+    """'#45' for a GitHub issue, else the shortened label."""
+    label = issue_label(url)
+    return label.rsplit(' ', 1)[-1] if ' #' in label else label
+
+
+def repository_of(url):
+    label = issue_label(url)
+    return label.rsplit(' ', 1)[0].split('/')[-1] if ' #' in label else ''
 
 
 class Model:
@@ -107,6 +192,8 @@ class Model:
         self.scroll = 0
         self.message = None
         self.fingerprint = None
+        self.sidebar = True
+        self.help = False
         self.load()
 
     def load(self):
@@ -120,12 +207,17 @@ class Model:
         self.choices = self.owner.model_choices()
         self.benchmarks = self.owner.benchmarks()
         self.issues = self.owner.issues()
+        self.running = projection.running()
+        # While the engine is working on a mission, its pending decision is not actionable yet.
+        busy = {item.get('url') for item in self.running}
+        self.decisions = [item for item in self.decisions if item.get('url') not in busy]
         self.fingerprint = projection.fingerprint()
         self.detail_value = projection.mission(self.detail) if self.detail else None
         self.loaded_at = time.time()
 
     def refresh_if_changed(self, force=False):
-        if force or self.projection.fingerprint() != self.fingerprint or time.time() - self.loaded_at > 30:
+        busy = self.running and time.time() - self.loaded_at > 3
+        if force or busy or self.projection.fingerprint() != self.fingerprint or time.time() - self.loaded_at > 30:
             self.load()
             return True
         return False
@@ -236,30 +328,58 @@ class Model:
         return next((m for m in matches if m.get('active')), matches[0] if matches else None)
 
     def decision_for_view(self):
-        """The decision the visible selection refers to, if it has one."""
+        """The decision the visible selection refers to; on summary views, the active mission's."""
         if self.detail:
             return next((item for item in self.decisions if item.get('mission') == self.detail), None)
         if TABS[self.tab] == 'Approvals':
             return self.current()
         if TABS[self.tab] == 'Missions' and self.current():
             return next((item for item in self.decisions if item.get('mission') == self.current()['id']), None)
+        if TABS[self.tab] in ('Overview', 'Activity', 'Models'):
+            return self.decisions[0] if self.decisions else None
         return None
+
+    # ---- situation -------------------------------------------------------------------
+    def active_mission(self):
+        """The mission WindKnot can act on now, if any (unresolved and pinned by the owner policy)."""
+        return next((m for m in self.missions if m.get('active') and not m.get('resolution')), None)
+
+    def is_running(self, url=None):
+        return any(url is None or item.get('url') == url for item in self.running)
+
+    def situation(self):
+        """One sentence and a style: what is going on, in plain words."""
+        mission = self.active_mission()
+        if self.running:
+            item = self.running[0]
+            what = {'run': 'working on', 'resume': 'working on', 'integrate': 'running the full suite for',
+                    'review-submit': 'recording the review for'}.get(item.get('operation'), 'working on')
+            return f'WindKnot is {what} {short_issue(item.get("url"))}', ACCENT
+        if self.decisions:
+            count = len(self.decisions)
+            return (f'{count} decision{"s" if count != 1 else ""} need{"s" if count == 1 else ""} you'
+                    f' — {self.decisions[0]["title"].lower()}', WARN)
+        if mission:
+            return f'{short_issue(mission["url"])} is waiting', PLAIN
+        drafted = [item for item in self.issues if self.owner.draft(item['url'])]
+        if drafted:
+            return f'Idle — {short_issue(drafted[0]["url"])} has a scope ready to approve (4 Issues)', PLAIN
+        return 'Idle — add a GitHub issue to start (4 Issues, then n)', DIM
 
     # ---- views ---------------------------------------------------------------------
     def header(self):
-        runtime = self.runtime
-        stable = (runtime.get('stable') or {}).get('selected')
-        candidates = runtime['releases'].get('candidate', [])
-        channel = f'stable {stable[:10]}' if stable else (
-            f'candidate {candidates[-1][:10]}' if candidates else 'no runtime snapshot')
+        text, style = self.situation()
         ollama = self.models['ollama']
-        return [('WindKnot', BOLD), ('  ' + (runtime['install'].get('source_name') or ''), DIM),
-                (f'  ·  {channel}', PLAIN),
-                (f"  ·  Ollama {ollama['version']}" if ollama['reachable'] else '  ·  Ollama unreachable',
-                 PLAIN if ollama['reachable'] else BAD)]
+        loaded = [item['model'] for item in self.models['loaded']]
+        spinner = SPINNER[int(time.time() * 2) % len(SPINNER)] + ' ' if self.running else ''
+        line = [(' WindKnot ', 'tab'), ('  ', PLAIN), (spinner + text, style)]
+        line.append(('    Ollama ' + ('✓' if ollama['reachable'] else '✗'), OK if ollama['reachable'] else BAD))
+        if loaded:
+            line.append((' · ' + ', '.join(short_model(name) for name in loaded) + ' in memory', DIM))
+        return line
 
     def tabs(self):
-        line = []
+        line = [(' ', PLAIN)]
         for index, name in enumerate(TABS):
             label = f' {index + 1} {name}'
             if name == 'Approvals' and self.decisions:
@@ -267,72 +387,197 @@ class Model:
             if name == 'Issues' and self.issues:
                 label += f' ({len(self.issues)})'
             line.append((label + ' ', 'tab' if index == self.tab and not self.detail else DIM))
-            line.append(('  ', PLAIN))
+            line.append((' ', PLAIN))
         return line
 
     def footer(self):
-        keys = '↑↓ move  ⏎ open  esc back  1-6 views  r refresh  q quit' if not self.detail else \
-            '↑↓ scroll  esc back  r refresh  q quit'
-        if not self.detail and TABS[self.tab] == 'Models':
-            return [('←→ change the selected role   ', 'tab'), ('↑↓ move  1-6 views  q quit', DIM)]
-        if not self.detail and TABS[self.tab] == 'Issues':
-            return [('n add link  o repo folder  d draft with Claude  e edit  p check  a approve  x remove   ',
-                     'tab'), ('1-6 views  q quit', DIM)]
+        common = [('1-6', 'views'), ('?', 'help'), ('q', 'quit')]
+        if self.help:
+            return keys(('any key', 'close help'))
+        if self.detail:
+            decision = self.decision_for_view()
+            actions = [(ACTIONS[name][0], ACTIONS[name][1]) for name in (decision or {}).get('actions', [])]
+            return keys(*actions, ('↑↓', 'scroll'), ('esc', 'back'), *common)
+        name = TABS[self.tab]
+        if name == 'Models':
+            return keys(('↑↓', 'role'), ('←→', 'change model'), *common)
+        if name == 'Issues':
+            return keys(('n', 'add link'), ('o', 'repo folder'), ('d', 'draft with Claude'), ('e', 'edit'),
+                        ('p', 'check'), ('a', 'approve'), ('x', 'remove'), *common)
         decision = self.decision_for_view()
-        actions = []
-        if decision:
-            actions = [f'{ACTIONS[name][0]} {ACTIONS[name][1]}' for name in decision.get('actions', [])]
-        return [(('  '.join(actions) + '   ') if actions else '', 'tab'), (keys, DIM)]
+        actions = [(ACTIONS[key][0], ACTIONS[key][1]) for key in (decision or {}).get('actions', [])]
+        navigation = [('↑↓', 'move'), ('⏎', 'open')] if name in ('Approvals', 'Missions') else []
+        return keys(*actions, *navigation, *common)
 
     def body(self):
+        if self.help:
+            return help_view(self)
         if self.detail:
             return mission_view(self.detail_value) if self.detail_value else [[('Mission not found.', BAD)]]
         return [overview_view, approvals_view, missions_view, issues_view, models_view, activity_view][self.tab](self)
 
 
+SHORT = {'approved': 'Approved', 'tests': 'Test', 'fix': 'Fix', 'checks': 'Checks', 'review': 'Review',
+         'integration': 'Full suite', 'decision': 'You'}
+GUIDE = (('Add a GitHub issue link', '4 Issues, then n'),
+         ('Claude drafts the scope: which function, which test, what must change', 'd, then e to edit'),
+         ('You approve the scope; it becomes the next mission', 'a'),
+         ('Local models write a test and the fix; checks and review run by themselves', 'g to start'),
+         ('You accept the verified branch, or abandon it', 'a or x'))
+
+
+def pipeline(steps, running=False):
+    """The whole journey on one line: ✓ Approved ─ ✓ Test ─ ◉ Fix ─ ○ Checks …"""
+    line = [('  ', PLAIN)]
+    for index, (key, _, state, _) in enumerate(steps):
+        icon, style = ICONS[state]
+        if state == 'now' and running:
+            icon = SPINNER[int(time.time() * 2) % len(SPINNER)]
+        line.append((f'{icon} {SHORT[key]}', BOLD if state in ('now', 'waiting', 'blocked') else style
+                     if state != 'done' else OK))
+        if index < len(steps) - 1:
+            line.append((' ─ ', DIM))
+    return line
+
+
 def overview_view(model):
-    lines = []
-    waiting = len(model.decisions)
-    lines.append([(f' {waiting} decision{"s" if waiting != 1 else ""} waiting for you ', 'tab' if waiting else DIM),
-                  ('   press 2 to review' if waiting else '', DIM)])
+    lines = [heading('Now')]
+    mission = model.active_mission()
+    if mission:
+        running = model.is_running(mission['url'])
+        steps = progress(mission, running)
+        lines.append([(f'  {short_issue(mission["url"])}  ', BOLD), (mission.get('title') or '', PLAIN),
+                      (f'   {repository_of(mission["url"])}', DIM)])
+        scope = mission.get('scope') or {}
+        if scope.get('source'):
+            target = scope['source'] + (f" :: {mission['symbol']}" if mission.get('symbol') else '')
+            lines.append([('  Changing ', DIM), (target, ACCENT),
+                          (f'   updated {ago(mission.get("updated"))}', DIM)])
+        lines.append([])
+        lines.append(pipeline(steps, running))
+        current = next((step for step in steps if step[2] not in ('done', 'todo')), None)
+        if current and current[3]:
+            icon, style = ICONS[current[2]]
+            if current[2] == 'now' and running:
+                icon = SPINNER[int(time.time() * 2) % len(SPINNER)]
+            lines.append([])
+            for index, text in enumerate(wrap(current[3], 100)):
+                lines.append([(f'  {icon} ' if index == 0 else '    ', style), (text, style)])
+        decision = model.decision_for_view()
+        if decision:
+            lines.append([])
+            lines.append([('  What you can do: ', DIM)] + keys(*[(ACTIONS[name][0], ACTIONS[name][1])
+                                                                 for name in decision['actions']]))
+            if not (current and current[3] and current[3] in decision['detail']):
+                for text in wrap(decision['detail'], 100):
+                    lines.append([('  ' + text, DIM)])
+    else:
+        lines.append([('  No mission is running. This is how a change gets made:', PLAIN)])
+        lines.append([])
+        for index, (step, how) in enumerate(GUIDE, 1):
+            lines.append(cells((f'  {index}  ', 5, ACCENT), (step, 76, PLAIN), (how, None, DIM)))
     lines.append([])
     lines.append(heading('Models'))
+    roles = {item['role']: item for item in model.models['roles']}
     loaded = {item['model'] for item in model.models['loaded']}
-    for role in model.models['roles']:
-        if role.get('cloud'):
-            state = (ACCENT, 'cloud')
-        elif role.get('enabled') is False:
-            state = (DIM, 'not enabled')
-        elif role.get('model') in loaded:
-            state = (OK, 'loaded in memory')
-        elif role.get('installed'):
-            state = (PLAIN, 'installed')
-        elif role.get('installed') is False:
-            state = (BAD, 'missing')
-        else:
-            state = (DIM, 'not configured')
-        lines.append(cells(('  ' + role['role'], 20, PLAIN), (role.get('model') or '—', 22, ACCENT),
-                           (state[1], None, state[0])))
-    ollama = model.models['ollama']
-    lines.append([('  ' + (f"Ollama {ollama['version']} · " + (f"{len(loaded)} model(s) loaded" if loaded
-                   else 'nothing loaded') if ollama['reachable'] else 'Ollama is not reachable'), DIM)])
-    lines.append([])
-    lines.append(heading('Runtime'))
-    runtime = model.runtime
-    policy = runtime.get('policy') or {}
-    stable = (runtime.get('stable') or {}).get('selected')
-    for label, value in (
-            ('Stable release', stable[:12] if stable else 'none promoted'),
-            ('Candidates', ', '.join(c[:12] for c in runtime['releases'].get('candidate', [])) or 'none'),
-            ('Consumer capability', 'approved' if policy.get('consumer_approved') else 'none'),
-            ('Standing policy', 'active' if policy.get('standing_policy') else 'none'),
-            ('Cloud escalation', runtime['cloud_escalation'])):
-        lines.append(cells(('  ' + label, 22, DIM), (value, None, PLAIN)))
-    for blocker in runtime['blockers']:
-        lines.append([('  ! ', WARN), (blocker['explanation'] or blocker['code'], WARN)])
+    parts = []
+    for label, key in (('Engineer', 'engineer'), ('Fallback', 'fallback engineer'), ('Reviewer', 'reviewer')):
+        role = roles.get(key, {})
+        name = role.get('model') if role.get('enabled') is not False else 'none'
+        parts += [(f'  {label} ', DIM), (name or '—', ACCENT), (' ●' if name in loaded else '', OK)]
+    lines.append(parts + [('     5 Models to change', DIM)])
+    stable = (model.runtime.get('stable') or {}).get('selected')
+    candidates = model.runtime['releases'].get('candidate', [])
+    lines.append([('  Runtime ', DIM), (f'stable {stable[:10]}' if stable else
+                                         f'candidate {candidates[-1][:10]}' if candidates else 'none installed', PLAIN),
+                  (f"   ({len(model.runtime['blockers'])} runtime note{'s' if len(model.runtime['blockers']) != 1 else ''}"
+                   ' — see 6 Activity)' if model.runtime['blockers'] else '', DIM)])
     lines.append([])
     lines.append(heading('Recent missions'))
-    lines.extend(mission_rows(model.missions[:6], None))
+    lines.extend(mission_rows(model.missions[:5], None))
+    return lines
+
+
+def sidebar_view(model, width):
+    """Left pane: the active mission's journey, what is next, the queue and recent outcomes."""
+    room = width - 3
+    lines = [[(' ACTIVE MISSION', BOLD)]]
+    mission = model.active_mission()
+    if mission:
+        running = model.is_running(mission['url'])
+        lines.append([(f' {short_issue(mission["url"])}', BOLD), (f'  {repository_of(mission["url"])}', DIM),
+                      ('  ● running' if running else '', ACCENT)])
+        for text in wrap(mission.get('title') or '', room)[:2]:
+            lines.append([(' ' + text, PLAIN)])
+        lines.append([])
+        for key, label, state, note in progress(mission, running):
+            icon, style = ICONS[state]
+            if state == 'now' and running:
+                icon = SPINNER[int(time.time() * 2) % len(SPINNER)]
+            lines.append([(f' {icon} ', style), (label, BOLD if state in ('now', 'waiting', 'blocked')
+                                                 else DIM if state in ('todo', 'skipped') else PLAIN)])
+            for text in wrap(note, room - 3)[:4] if note else []:
+                lines.append([('    ' + text, style if state in ('blocked', 'waiting') else DIM)])
+        lines.append([(f' updated {ago(mission.get("updated"))}', DIM)])
+        decision = next((item for item in model.decisions if item.get('mission') == mission['id']), None)
+        if decision:
+            lines.append([])
+            lines.append([(' NEXT', BOLD)])
+            for name in decision['actions']:
+                lines.append([(' ', PLAIN), (f' {ACTIONS[name][0]} ', 'key'), (' ' + ACTIONS[name][1], PLAIN)])
+    else:
+        start = next((item for item in model.decisions if item['kind'] == 'start'), None)
+        if start:
+            lines.append([(f' {short_issue(start["url"])} approved', PLAIN)])
+            lines.append([(' ', PLAIN), (' g ', 'key'), (' start the mission', PLAIN)])
+        else:
+            lines.append([(' Nothing running.', DIM)])
+            lines.append([(' Approve a scope in 4 Issues.', DIM)])
+    active_urls = {mission['url']} if mission else set()
+    queue = [item for item in model.issues if item['url'] not in active_urls
+             and not any(m['url'] == item['url'] and m.get('resolution') == 'accepted' for m in model.missions)]
+    lines.append([])
+    lines.append([(' QUEUE', BOLD), (f'  {len(queue)}' if queue else '', DIM)])
+    if not queue:
+        lines.append([(' Empty — press 4, then n.', DIM)])
+    for item in queue[:5]:
+        drafted = model.owner.draft(item['url'])
+        lines.append([(' · ', DIM), (short_issue(item['url']).ljust(6), PLAIN),
+                      ('scope ready' if drafted else 'needs a scope', ACCENT if drafted else DIM)])
+        if item.get('title'):
+            lines.append([('   ' + item['title'][:room - 3], DIM)])
+    finished = [m for m in model.missions if m.get('resolution')][:4]
+    if finished:
+        lines.append([])
+        lines.append([(' RECENT', BOLD)])
+        for item in finished:
+            accepted = item['resolution'] == 'accepted'
+            lines.append([(' ✓ ' if accepted else ' – ', OK if accepted else DIM),
+                          (short_issue(item['url']).ljust(5), PLAIN),
+                          (item['resolution'].ljust(10), OK if accepted else DIM), (ago(item.get('updated')), DIM)])
+    return lines
+
+
+def help_view(model):
+    lines = [heading('How WindKnot works'), []]
+    for index, (step, how) in enumerate(GUIDE, 1):
+        lines.append(cells((f'  {index}  ', 5, ACCENT), (step, 76, PLAIN), (how, None, DIM)))
+    lines += [[], [('  Nothing changes your repository until you approve it here, and each approval is bound to the',
+                    DIM)], [('  exact scope and models shown. Local models run on this PC; cloud review only sees',
+                             DIM)], [('  the approved issue, scope, patch and test results.', DIM)], [],
+              heading('Views'), []]
+    for key, name, text in (('1', 'Overview', 'what is happening now and how far the mission has got'),
+                            ('2', 'Approvals', 'everything waiting for your decision'),
+                            ('3', 'Missions', 'every mission, with its timeline, tokens and diff (⏎ to open)'),
+                            ('4', 'Issues', 'add GitHub links, draft and approve scopes'),
+                            ('5', 'Models', 'choose the model for each role, with your benchmark results'),
+                            ('6', 'Activity', 'runtime events')):
+        lines.append([('  ', PLAIN), (f' {key} ', 'key'), (f' {name:<11}', BOLD), (text, PLAIN)])
+    lines += [[], heading('Mission actions'), []]
+    for name in ('run', 'claude_review', 'integrate', 'accept', 'abandon'):
+        key, label, _, _ = ACTIONS[name]
+        lines.append([('  ', PLAIN), (f' {key} ', 'key'), (' ' + label, PLAIN)])
+    lines += [[], [('  s hides the side panel · r refreshes · q quits', DIM)]]
     return lines
 
 
@@ -343,15 +588,16 @@ def mission_rows(missions, selected):
                   ('Models', 20, DIM), ('Tokens', 8, DIM), ('Updated', None, DIM))]
     for index, mission in enumerate(missions):
         style, label = status_of(mission)
-        marker = '▸' if index == selected else ('●' if mission.get('active') else ' ')
+        marker = '▸' if index == selected else ('●' if mission.get('active') and not mission.get('resolution') else ' ')
         row = cells((marker, 1, 'select' if index == selected else ACCENT), (issue_label(mission['url']), 30, BOLD if index == selected else PLAIN),
                     (label, 14, style), ((mission.get('stage') or '—').replace('_', ' '), 22, PLAIN),
                     (', '.join(mission['models']) or '—', 20, PLAIN),
                     (number(mission['tokens']['prompt'] + mission['tokens']['output']), 8, PLAIN),
                     (ago(mission.get('updated')), None, DIM))
         rows.append(row)
-    rows.append([])
-    rows.append([('  ● active mission (the only one WindKnot can act on)', DIM)])
+    if any(m.get('active') and not m.get('resolution') for m in missions):
+        rows.append([])
+        rows.append([('  ● active mission (the only one WindKnot can act on)', DIM)])
     return rows
 
 
@@ -384,6 +630,9 @@ def mission_view(mission):
              [(f"  {mission['url']}", DIM)],
              cells(('  Scope', 14, DIM), (mission['scope'].get('source') or '—', None, PLAIN)),
              cells(('  Stage', 14, DIM), ((mission.get('stage') or '—').replace('_', ' '), None, PLAIN))]
+    lines.append([])
+    lines.append(pipeline(progress(mission)))
+    lines.append([])
     if mission.get('reason'):
         lines.append([('  ! ' + (mission.get('explanation') or mission['reason']), BAD)])
         lines.append([('    ' + mission['reason'], DIM)])
@@ -594,7 +843,13 @@ def issues_view(model):
 
 
 def activity_view(model):
-    lines = [heading('Runtime events'), []]
+    lines = []
+    if model.runtime['blockers']:
+        lines += [heading('Runtime notes'), []]
+        for blocker in model.runtime['blockers']:
+            lines.append([('  ! ', WARN), (blocker['explanation'] or blocker['code'], PLAIN)])
+        lines.append([])
+    lines += [heading('Runtime events'), []]
     if not model.events:
         return lines + [[('  No runtime events recorded.', DIM)]]
     for event in model.events:
@@ -616,7 +871,7 @@ class Screen:
     @staticmethod
     def colours():
         styles = {PLAIN: curses.A_NORMAL, BOLD: curses.A_BOLD, DIM: curses.A_DIM,
-                  'select': curses.A_BOLD, 'tab': curses.A_REVERSE}
+                  'select': curses.A_BOLD, 'tab': curses.A_REVERSE, 'key': curses.A_REVERSE | curses.A_BOLD}
         if curses.has_colors():
             curses.start_color()
             curses.use_default_colors()
@@ -627,17 +882,20 @@ class Screen:
                 styles[name] = curses.color_pair(index)
             curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_CYAN)
             styles['tab'] = curses.color_pair(7)
+            curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_WHITE)
+            styles['key'] = curses.color_pair(8) | curses.A_BOLD
             styles['select'] = curses.color_pair(4) | curses.A_BOLD
         return {**{ADD: curses.A_NORMAL, DEL: curses.A_NORMAL, OK: curses.A_NORMAL, WARN: curses.A_BOLD,
                    BAD: curses.A_BOLD, ACCENT: curses.A_NORMAL}, **styles}
 
-    def write(self, row, line, width):
-        column = 0
+    def write(self, row, line, width, start=0):
+        """Draw styled parts from column start, clipped to width columns."""
+        column, limit = start, start + width - 1
         for text, style in line:
-            if column >= width - 1:
+            if column >= limit:
                 break
             try:
-                self.stdscr.addnstr(row, column, text, width - 1 - column, self.styles.get(style, 0))
+                self.stdscr.addnstr(row, column, text, limit - column, self.styles.get(style, 0))
             except curses.error:
                 pass
             column += len(text)
@@ -646,20 +904,32 @@ class Screen:
         model, screen = self.model, self.stdscr
         screen.erase()
         height, width = screen.getmaxyx()
+        side = 38 if model.sidebar and width >= 110 and not model.help else 0
         self.write(0, model.header(), width)
-        self.write(1, model.tabs(), width)
-        self.write(2, [('─' * width, DIM)], width)
+        self.write(1, [('─' * width, DIM)], width)
+        if side:
+            for offset, line in enumerate(sidebar_view(model, side)[:height - 4]):
+                self.write(2 + offset, line, side - 1)
+            for row in range(2, height - 2):
+                self.write(row, [('│', DIM)], 2, side - 1)
+            try:
+                screen.addstr(1, side - 1, '┬', self.styles[DIM])
+                screen.addstr(height - 2, side - 1, '┴', self.styles[DIM])
+            except curses.error:
+                pass
+        main = width - side
+        self.write(2, model.tabs(), main, side)
         body = model.body()
-        room = max(1, height - 5)
-        if model.detail:
+        room = max(1, height - 7)
+        if model.detail or model.help:
             model.scroll = min(model.scroll, max(0, len(body) - room))
             visible = body[model.scroll:model.scroll + room]
         else:
             visible = body[:room]
         for offset, line in enumerate(visible):
-            self.write(3 + offset, line, width)
+            self.write(4 + offset, [(' ', PLAIN)] + line, main, side)
         self.write(height - 2, [('─' * width, DIM)], width)
-        footer = [(model.message, WARN), ('   ', PLAIN)] if model.message else []
+        footer = [(' ' + model.message + ' ', WARN), ('  ', PLAIN)] if model.message else [(' ', PLAIN)]
         self.write(height - 1, footer + model.footer(), width)
         screen.refresh()
 
@@ -834,8 +1104,17 @@ class Screen:
                 model.refresh_if_changed()
                 continue
             model.message = None
+            if model.help:
+                model.help, model.scroll = False, 0
+                continue
             if key in (ord('q'), ord('Q')):
                 return 0
+            if key == ord('?'):
+                model.help, model.scroll = True, 0
+                continue
+            if key == ord('s') and TABS[model.tab] != 'Issues':
+                model.sidebar = not model.sidebar
+                continue
             if key in (27, curses.KEY_BACKSPACE, curses.KEY_LEFT) and model.detail:
                 model.back()
             elif key in (curses.KEY_UP, ord('k')):

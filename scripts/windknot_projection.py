@@ -224,9 +224,14 @@ class Projection:
             capability = approval.get('capability') or {}
             verification = capability.get('verification') or {}
             provenance = approval.get('approval_provenance') or {}
+            discovery = read_json(directory / 'discovery.json', {}) or {}
+            requirements = discovery.get('requirements') or {}
+            spec = (discovery.get('proposed_scope') or {}).get('spec') or {}
             result[approval.get('capability_sha256')] = {
                 'proposal_id': directory.name,
                 'issue_url': proposal.get('issue_url'),
+                'title': requirements.get('title') if isinstance(requirements, dict) else None,
+                'symbol': spec.get('symbol') if isinstance(spec, dict) else None,
                 'mission_id': capability.get('mission_id'),
                 'source': verification.get('source'),
                 'module': verification.get('module'),
@@ -301,8 +306,15 @@ class Projection:
             updated = max(path.stat().st_mtime for path in directory.iterdir())
         except (OSError, ValueError):
             updated = None
+        run_status = {run['run'].rsplit('-', 1)[-1]: run.get('status') for run in runs}
         return {
             'id': issue_id, 'url': state.get('url') or (enrollment or {}).get('issue_url'),
+            'title': (enrollment or {}).get('title'),
+            'symbol': (enrollment or {}).get('symbol'),
+            'written': {'tests': run_status.get('tests') == 'static_candidate',
+                        'fix': any(run_status.get(name) == 'static_candidate'
+                                   for name in ('impl', 'repair', 'fb', 'ifb'))},
+            'review_provider': ((enrollment or {}).get('review') or {}).get('provider'),
             'status': state.get('status', 'pending'), 'stage': state.get('stage'),
             'reason': state.get('reason'), 'explanation': EXPLAIN.get(state.get('reason'), ''),
             'resolution': (resolution or {}).get('resolution'),
@@ -320,6 +332,28 @@ class Projection:
             'runtime': commits.get(state.get('runtime')),
             'updated': updated,
         }
+
+    def running(self):
+        """Engine operations running right now, from the process table (Linux only, read-only)."""
+        result = []
+        for entry in Path('/proc').glob('[0-9]*/cmdline'):
+            try:
+                argv = entry.read_bytes().split(b'\0')
+            except OSError:
+                continue
+            argv = [part.decode('utf-8', 'replace') for part in argv if part]
+            script = next((i for i, part in enumerate(argv) if part.endswith('windknot_verification.py')), None)
+            if script is None or '--home' not in argv or argv[argv.index('--home') + 1:][:1] != [str(self.home)]:
+                continue
+            rest = argv[script + 1:]
+            try:
+                started = entry.parent.stat().st_mtime
+            except OSError:
+                started = None
+            result.append({'operation': rest[0] if rest else None,
+                           'url': rest[1] if len(rest) > 1 and not rest[1].startswith('--') else None,
+                           'pid': int(entry.parent.name), 'started': started})
+        return result
 
     def issue_for_url(self, url):
         """The active mission for an issue URL, else its most recent one."""
