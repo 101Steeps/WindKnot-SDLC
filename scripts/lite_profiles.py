@@ -300,8 +300,14 @@ def validate_tasks(policy):
                     'review_repair', 'executable_repair'} and task['requirement'] and task['required_checks'])
         if task['route'] == 'local_model':
             require(task.get('cloud_implementation_authorised', False) is False and 'registration' not in task)
-            require('model' not in task or (task['model'] == core.FALLBACK_MODEL
-                                            and task['stage'] in ('executable_repair', 'implementation')),
+            # A task may name the owner-approved engineer (any stage) or fallback engineer
+            # (implementation and executable repair only). The client must hold the
+            # matching approved digest; the tag is only its local address.
+            role = task.get('model_role', 'fallback' if 'model' in task else None)
+            require(('model' in task) == (role is not None)
+                    and (role is None or (core.model_tag(task['model']) and (
+                        role == 'engineer' or (role == 'fallback'
+                                               and task['stage'] in ('executable_repair', 'implementation'))))),
                     'invalid_model_identity')
         else:
             registration = task['registration']

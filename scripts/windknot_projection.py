@@ -89,6 +89,16 @@ def model_names():
             if isinstance(item, dict)}
 
 
+def installed_models():
+    """Local (not remote-backed) Ollama tags with digest and size, for choosing a model."""
+    tags = ollama('/api/tags') or {}
+    return [{'name': item.get('name'), 'digest': item.get('digest'), 'size': item.get('size'),
+             'parameters': (item.get('details') or {}).get('parameter_size'),
+             'quantization': (item.get('details') or {}).get('quantization_level')}
+            for item in tags.get('models', []) if isinstance(item, dict) and item.get('name')
+            and not item.get('remote_host') and not item.get('remote_model')]
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -311,6 +321,14 @@ class Projection:
             'updated': updated,
         }
 
+    def issue_for_url(self, url):
+        """The active mission for an issue URL, else its most recent one."""
+        enrollments, active, commits = self.enrollments(), self.active_capability(), self.runtime_commits()
+        matches = [self.summary(issue_id, enrollments, active, commits) for issue_id in self.issue_ids()]
+        matches = [item for item in matches if item['url'] == url]
+        matches.sort(key=lambda item: (bool(item['active']), item['updated'] or 0), reverse=True)
+        return matches[0] if matches else None
+
     def missions(self):
         enrollments, active, commits = self.enrollments(), self.active_capability(), self.runtime_commits()
         items = [self.summary(issue_id, enrollments, active, commits) for issue_id in self.issue_ids()]
@@ -402,6 +420,17 @@ class Projection:
             elif status in ('pending', 'approved'):
                 items.append({**base, 'kind': 'start', 'actions': ['run'],
                               'title': 'Start the approved mission', 'detail': 'No run has started yet.'})
+            elif status == 'AWAITING_CLOUD_REVIEW':
+                provider = ((read_json(self.home / 'consumer.json') or {}).get('review') or {}).get('provider')
+                if provider == 'claude':
+                    items.append({**base, 'kind': 'cloud_review', 'actions': ['claude_review', 'abandon'],
+                                  'title': 'Run the approved Claude review',
+                                  'detail': 'Sends only the approved issue, scope, patch and verification to '
+                                            'Claude (tools off, no saved session); the engine checks the report.'})
+                else:
+                    items.append({**base, 'kind': 'cloud_review', 'actions': ['abandon'],
+                                  'title': 'Waiting for the Codex review',
+                                  'detail': 'Submit the Codex report with `windknot review-submit`, or abandon.'})
             elif status == 'BLOCKED' and mission['hybrid_eligible']:
                 items.append({**base, 'kind': 'hybrid', 'actions': ['abandon'],
                               'title': 'Local models are blocked',

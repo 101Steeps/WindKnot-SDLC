@@ -42,7 +42,8 @@ def install(source, destination):
         (root / 'bin').mkdir(mode=0o700)
         for name in ('windknot_runtime.py', 'windknot_store.py',
                      'lite_mission.py', 'pragmatic_admission.py',
-                     'windknot_projection.py', 'windknot_tui.py'):
+                     'windknot_projection.py', 'windknot_tui.py', 'windknot_owner.py',
+                     'windknot_claude_review.py'):
             shutil.copyfile(source / 'scripts' / name, root / 'bin' / name)
         qualification_runtime = root / 'bin' / 'qualification-runtime'
         qualification_runtime.mkdir(mode=0o700)

@@ -16,9 +16,10 @@ import subprocess
 import sys
 import time
 
-from windknot_projection import Projection
+from windknot_projection import Projection, installed_models
+import windknot_owner as owner_files
 
-TABS = ('Overview', 'Approvals', 'Missions', 'Activity')
+TABS = ('Overview', 'Approvals', 'Missions', 'Issues', 'Models', 'Activity')
 # Style names map to curses colour pairs in Screen.colours().
 OK, WARN, BAD, ACCENT, DIM, BOLD, ADD, DEL, PLAIN = 'ok', 'warn', 'bad', 'accent', 'dim', 'bold', 'add', 'del', ''
 
@@ -28,6 +29,7 @@ ACTIONS = {
     'integrate': ('i', 'run trusted integration', ['integrate', '--execute-trusted-integration'], True),
     'accept': ('a', 'accept the change', ['resolve', '--resolution', 'accepted'], False),
     'abandon': ('x', 'abandon the mission', ['resolve', '--resolution', 'abandoned'], False),
+    'claude_review': ('c', 'run the Claude review', ['claude-review'], True),
 }
 
 STATUS = {
@@ -98,6 +100,7 @@ class Model:
     def __init__(self, home):
         self.home = Path(home)
         self.projection = Projection(home)
+        self.owner = owner_files.Owner(home)
         self.tab = 0
         self.selected = {name: 0 for name in TABS}
         self.detail = None
@@ -113,6 +116,10 @@ class Model:
         self.missions = projection.missions()['missions']
         self.decisions = projection.decisions()['decisions']
         self.events = projection.events()['events']
+        self.installed = installed_models()
+        self.choices = self.owner.model_choices()
+        self.benchmarks = self.owner.benchmarks()
+        self.issues = self.owner.issues()
         self.fingerprint = projection.fingerprint()
         self.detail_value = projection.mission(self.detail) if self.detail else None
         self.loaded_at = time.time()
@@ -125,7 +132,8 @@ class Model:
 
     # ---- navigation ----------------------------------------------------------------
     def items(self):
-        return {'Approvals': self.decisions, 'Missions': self.missions}.get(TABS[self.tab], [])
+        return {'Approvals': self.decisions, 'Missions': self.missions, 'Issues': self.issues,
+                'Models': list(owner_files.ROLES)}.get(TABS[self.tab], [])
 
     def current(self):
         items = self.items()
@@ -144,6 +152,11 @@ class Model:
             self.selected[name] = max(0, min(len(items) - 1, self.selected[name] + delta))
 
     def open(self):
+        if TABS[self.tab] == 'Models':
+            self.cycle_model(1)
+            return
+        if TABS[self.tab] == 'Issues':
+            return
         item = self.current()
         mission = item.get('id') if TABS[self.tab] == 'Missions' else item.get('mission') if item else None
         if mission:
@@ -152,6 +165,75 @@ class Model:
 
     def back(self):
         self.detail, self.detail_value, self.scroll = None, None, 0
+
+    # ---- models and issues ---------------------------------------------------------
+    def model_options(self, role):
+        return self.owner.options(role, [item['name'] for item in self.installed])
+
+    def current_choice(self, role):
+        """The owner's choice for the next mission, defaulting to what is approved now."""
+        if role in self.choices:
+            return self.choices[role]
+        roles = {item['role']: item for item in self.models['roles']}
+        if role == 'engineer':
+            return roles.get('engineer', {}).get('model')
+        if role == 'fallback':
+            fallback = roles.get('fallback engineer', {})
+            return fallback.get('model') if fallback.get('enabled') else None
+        reviewer = roles.get('reviewer', {})
+        if reviewer.get('cloud'):
+            return 'cloud:' + reviewer['model'].removeprefix('cloud (').removesuffix(')')
+        return reviewer.get('model')
+
+    def cycle_model(self, delta):
+        role = self.current()
+        if role is None:
+            return
+        options = self.model_options(role)
+        if not options:
+            self.message = 'Ollama lists no local models.'
+            return
+        present = self.current_choice(role)
+        index = options.index(present) if present in options else -1
+        choice = options[(index + delta) % len(options)]
+        self.choices = self.owner.choose_model(role, choice)
+        self.message = f'{owner_files.ROLE_LABELS[role]} for the next mission: {describe_choice(role, choice)}.'
+
+    def chosen_models(self):
+        """Enrollment inputs from the owner's choices; empty when nothing differs from the defaults."""
+        digests = {item['name']: item['digest'] for item in self.installed}
+        result = {}
+        for role in owner_files.ROLES:
+            if role in self.choices:
+                result[role] = self.choices[role]
+        reviewer = result.get('reviewer', self.current_choice('reviewer'))
+        if reviewer and not reviewer.startswith('cloud:'):
+            result['reviewer_digest'] = digests.get(reviewer)
+        elif not reviewer:
+            engineer = result.get('engineer', self.current_choice('engineer'))
+            result['reviewer_digest'] = digests.get(engineer)
+        return result
+
+    def enrollment_commit(self):
+        stable = (self.runtime.get('stable') or {}).get('selected')
+        candidates = self.runtime['releases'].get('candidate', [])
+        return stable or (candidates[-1] if candidates else None)
+
+    def engine_supports_model_choice(self, commit=None):
+        commit = commit or self.enrollment_commit()
+        if not commit:
+            return False
+        for channel in ('stable', 'candidate'):
+            engine = self.home / 'releases' / channel / commit / 'source' / 'scripts' / 'windknot_verification.py'
+            try:
+                return b'--cloud-reviewer' in engine.read_bytes()
+            except OSError:
+                continue
+        return False
+
+    def issue_mission(self, url):
+        matches = [mission for mission in self.missions if mission['url'] == url]
+        return next((m for m in matches if m.get('active')), matches[0] if matches else None)
 
     def decision_for_view(self):
         """The decision the visible selection refers to, if it has one."""
@@ -182,13 +264,20 @@ class Model:
             label = f' {index + 1} {name}'
             if name == 'Approvals' and self.decisions:
                 label += f' ({len(self.decisions)})'
+            if name == 'Issues' and self.issues:
+                label += f' ({len(self.issues)})'
             line.append((label + ' ', 'tab' if index == self.tab and not self.detail else DIM))
             line.append(('  ', PLAIN))
         return line
 
     def footer(self):
-        keys = '↑↓ move  ⏎ open  esc back  1-4 views  r refresh  q quit' if not self.detail else \
+        keys = '↑↓ move  ⏎ open  esc back  1-6 views  r refresh  q quit' if not self.detail else \
             '↑↓ scroll  esc back  r refresh  q quit'
+        if not self.detail and TABS[self.tab] == 'Models':
+            return [('←→ change the selected role   ', 'tab'), ('↑↓ move  1-6 views  q quit', DIM)]
+        if not self.detail and TABS[self.tab] == 'Issues':
+            return [('n add link  o repo folder  d draft with Claude  e edit  p check  a approve  x remove   ',
+                     'tab'), ('1-6 views  q quit', DIM)]
         decision = self.decision_for_view()
         actions = []
         if decision:
@@ -198,7 +287,7 @@ class Model:
     def body(self):
         if self.detail:
             return mission_view(self.detail_value) if self.detail_value else [[('Mission not found.', BAD)]]
-        return [overview_view, approvals_view, missions_view, activity_view][self.tab](self)
+        return [overview_view, approvals_view, missions_view, issues_view, models_view, activity_view][self.tab](self)
 
 
 def overview_view(model):
@@ -364,6 +453,146 @@ def mission_view(mission):
     return lines
 
 
+def describe_choice(role, choice):
+    if choice is None:
+        return 'none (no fallback)' if role == 'fallback' else 'same as engineer (local)' \
+            if role == 'reviewer' else '—'
+    if choice.startswith('cloud:'):
+        return f'cloud · {choice[6:].capitalize()}'
+    return choice
+
+
+def short_model(name):
+    return (name or '').split('/')[-1][:10]
+
+
+def models_view(model):
+    lines = [heading('Models for the next mission'), []]
+    roles = {item['role']: item for item in model.models['roles']}
+    approved = {'engineer': roles.get('engineer', {}).get('model'),
+                'fallback': roles.get('fallback engineer', {}).get('model')
+                if roles.get('fallback engineer', {}).get('enabled') else None,
+                'reviewer': roles.get('reviewer', {}).get('model')}
+    lines.append(cells(('  ', 2, PLAIN), ('Role', 20, DIM), ('Approved now', 26, DIM), ('Next mission', None, DIM)))
+    selected = min(model.selected['Models'], len(owner_files.ROLES) - 1)
+    for index, role in enumerate(owner_files.ROLES):
+        choice = model.current_choice(role)
+        mark = ('▸ ', 2, 'select') if index == selected else ('  ', 2, PLAIN)
+        changed = role in model.choices and describe_choice(role, choice) != (approved[role] or describe_choice(role, None))
+        lines.append(cells(mark, (owner_files.ROLE_LABELS[role], 20, BOLD if index == selected else PLAIN),
+                           (approved[role] or '—', 26, DIM),
+                           (('◂ ' if index == selected else '') + describe_choice(role, choice)
+                            + (' ▸' if index == selected else ''), None, ACCENT if changed or index == selected else PLAIN)))
+    lines.append([])
+    lines.append([('  Choices apply to the next mission you approve in Issues; a running mission keeps the', DIM)])
+    lines.append([('  models it was approved with. The approval binds each model by digest.', DIM)])
+    if model.choices and not model.engine_supports_model_choice():
+        lines.append([('  ! The installed runtime predates model choice; install a newer candidate to use these.',
+                       WARN)])
+    reviewer = model.current_choice('reviewer')
+    if reviewer and reviewer.startswith('cloud:'):
+        lines.append([(f'  Cloud review sends the approved issue, scope, patch and verification to '
+                       f'{reviewer[6:].capitalize()}.', DIM)])
+    lines.append([])
+    lines.extend(benchmark_lines(model))
+    return lines
+
+
+def benchmark_lines(model):
+    bench = model.benchmarks
+    lines = [heading('Benchmark results')]
+    if not bench:
+        return lines + [[('  No benchmark file. Put your results in ' + str(model.owner.directory / 'benchmarks.json')
+                          + ' to compare models here.', DIM)]]
+    names = list(bench['models'])
+    chosen = {model.current_choice('engineer'): 'E', model.current_choice('fallback'): 'F'}
+    width = 13
+    lines.append([('  ' + (bench.get('source') or ''), DIM)])
+    header = [('  ' + 'Problem class'.ljust(34), DIM), ('n'.rjust(4), DIM)]
+    for name in names:
+        tag = chosen.get(name)
+        label = (bench['models'][name].get('label') or short_model(name))[:width - 4]
+        header.append(((label + (f' {tag}' if tag else '')).rjust(width), ACCENT if tag else DIM))
+    lines.append(header)
+
+    def row(label, n, values, best='max', fmt=str, style=PLAIN):
+        numbers = [value for value in values if isinstance(value, (int, float))]
+        top = (max(numbers) if best == 'max' else min(numbers)) if numbers else None
+        line = [('  ' + label[:34].ljust(34), style), ((str(n) if n is not None else '').rjust(4), DIM)]
+        for name, value in zip(names, values):
+            text = fmt(value) if isinstance(value, (int, float)) else '—'
+            line.append((text.rjust(width), OK if value == top and len(set(numbers)) > 1 else
+                         ACCENT if name in chosen else PLAIN))
+        return line
+
+    for index, group in enumerate(bench.get('classes', [])):
+        lines.append(row(group['name'], group.get('n'),
+                         [(bench['models'][name].get('scores') or [None] * 99)[index] for name in names]))
+    total = sum(group.get('n') or 0 for group in bench.get('classes', [])) or None
+    lines.append(row('Delivered and correct', total, [bench['models'][n].get('delivered') for n in names], style=BOLD))
+    lines.append(row('Correct code written', total, [bench['models'][n].get('written') for n in names]))
+    lines.append(row('Wrong deliveries (lower is better)', None, [bench['models'][n].get('wrong') for n in names],
+                     best='min'))
+    lines.append(row('Seconds per task (lower is better)', None, [bench['models'][n].get('seconds') for n in names],
+                     best='min', fmt=lambda value: f'{value:.0f}'))
+    installed = {item['name'] for item in model.installed}
+    lines.append([])
+    for name in names:
+        note = bench['models'][name].get('best_for')
+        if note:
+            lines.append([('  ' + (bench['models'][name].get('label') or name)[:16].ljust(17), BOLD),
+                          (note, PLAIN), ('' if name in installed else '  (not installed)', WARN)])
+    for note in bench.get('notes', []):
+        lines.append([('  • ' + note, DIM)])
+    lines.append([('  Green marks the best in each row; E and F mark your engineer and fallback.', DIM)])
+    return lines
+
+
+def issues_view(model):
+    lines = [heading('Issues'), []]
+    if not model.issues:
+        return lines + [[('  No issues yet. Press n and paste a GitHub issue link.', DIM)]]
+    selected = min(model.selected['Issues'], len(model.issues) - 1)
+    lines.append(cells(('  ', 2, PLAIN), ('Issue', 30, DIM), ('Title', 40, DIM), ('GitHub', 8, DIM),
+                       ('Scope', 10, DIM), ('Mission', None, DIM)))
+    for index, item in enumerate(model.issues):
+        mission = model.issue_mission(item['url'])
+        draft = model.owner.draft(item['url'])
+        style, label = status_of(mission) if mission else (DIM, 'not started')
+        mark = ('▸ ', 2, 'select') if index == selected else ('  ', 2, PLAIN)
+        lines.append(cells(mark, (issue_label(item['url']), 30, BOLD if index == selected else PLAIN),
+                           ((item.get('title') or '(title unavailable)'), 40, PLAIN),
+                           (item.get('state') or '?', 8, OK if item.get('state') == 'open' else DIM),
+                           ('drafted' if draft else '—', 10, ACCENT if draft else DIM),
+                           (label + (' ●' if mission and mission.get('active') else ''), None, style)))
+    item = model.issues[selected]
+    draft = model.owner.draft(item['url'])
+    lines += [[], heading('Selected issue'), [(f"  {item['url']}", DIM)],
+              cells(('  Repository folder', 20, DIM), (item.get('root') or 'not set — press o', None,
+                                                        PLAIN if item.get('root') else WARN))]
+    if not draft:
+        lines.append([('  No scope yet. Press d and Claude reads the issue and the repository (read-only) to draft one.',
+                       DIM)])
+        return lines
+    scope = draft['scope']
+    regression = scope.get('regression', {})
+    for label, value in (('Function', f"{scope.get('source')} :: {scope.get('symbol')}"),
+                         ('New test', scope.get('test')),
+                         ('Requirement', scope.get('requirement')),
+                         ('Regression', f"{scope.get('symbol')}(*{json.dumps(regression.get('args'))}) "
+                                        f"now {json.dumps(regression.get('baseline'))}, "
+                                        f"must be {json.dumps(regression.get('expected'))}"),
+                         ('Other cases', str(len(scope.get('compatibility', [])))),
+                         ('Expected tests', str(draft.get('expected_tests'))),
+                         ('Drafted by', ', '.join(draft.get('drafted_by') or []))):
+        lines.append(cells(('  ' + label, 20, DIM), (str(value), None, PLAIN)))
+    if draft.get('notes'):
+        lines.append([('  Check: ' + draft['notes'], WARN)])
+    lines.append([('  e edits the draft, p checks it against the repository, a approves it (you confirm with y).',
+                   DIM)])
+    return lines
+
+
 def activity_view(model):
     lines = [heading('Runtime events'), []]
     if not model.events:
@@ -444,6 +673,128 @@ class Screen:
         self.stdscr.timeout(1000)
         return key in (ord('y'), ord('Y'))
 
+    def prompt(self, text):
+        """One line of input on the bottom row; empty or Esc cancels."""
+        height, width = self.stdscr.getmaxyx()
+        self.write(height - 1, [(' ' * (width - 1), PLAIN)], width)
+        self.write(height - 1, [(text, 'tab'), (' ', PLAIN)], width)
+        curses.echo()
+        curses.curs_set(1)
+        self.stdscr.timeout(-1)
+        try:
+            value = self.stdscr.getstr(height - 1, min(len(text) + 1, width - 2), 400)
+        except curses.error:
+            value = b''
+        finally:
+            curses.noecho()
+            curses.curs_set(0)
+            self.stdscr.timeout(1000)
+        return value.decode('utf-8', 'replace').strip()
+
+    def outside(self, label, work):
+        """Leave the full-screen view, run work() in this terminal, then come back."""
+        curses.def_prog_mode()
+        curses.endwin()
+        print(f'\n── WindKnot: {label} ──\n', flush=True)
+        try:
+            result = work()
+        except KeyboardInterrupt:
+            result = 130
+        except ValueError as error:
+            print(str(error), flush=True)
+            result = 1
+        print(f'\n── finished with exit code {result} ──', flush=True)
+        try:
+            input('Press Enter to return to WindKnot… ')
+        except (EOFError, KeyboardInterrupt):
+            pass
+        curses.reset_prog_mode()
+        self.stdscr.clear()
+        self.model.message = f'{label.capitalize()}: ' + ('done.' if result == 0 else f'exit code {result}.')
+        self.model.refresh_if_changed(force=True)
+        return result
+
+    def issue_key(self, key):
+        """Keys of the Issues view; returns False when the key is not one of them."""
+        model = self.model
+        item = model.current()
+        char = chr(key) if 0 < key < 256 else ''
+        if char == 'n':
+            url = self.prompt('GitHub issue link:')
+            if url:
+                try:
+                    added = model.owner.add_issue(url)
+                    model.message = f"Added {issue_label(added['url'])}" + (
+                        '' if added.get('root') else ' — press o to set its repository folder.')
+                except ValueError as error:
+                    model.message = str(error)
+                model.refresh_if_changed(force=True)
+                model.selected['Issues'] = len(model.issues) - 1
+            return True
+        if char not in ('o', 'd', 'e', 'p', 'a', 'x'):
+            return False
+        if item is None:
+            model.message = 'Add an issue first (n).'
+            return True
+        target = issue_label(item['url'])
+        if char == 'o':
+            root = self.prompt(f'Local repository folder for {target}:')
+            if root:
+                path = Path(root).expanduser()
+                if (path / '.git').exists():
+                    model.owner.update_issue(item['url'], root=str(path.resolve()))
+                    model.message = 'Repository folder set.'
+                else:
+                    model.message = f'{path} is not a git repository.'
+        elif char == 'x':
+            if self.confirm(f'Remove {target} from the list? (missions are kept)'):
+                model.owner.remove_issue(item['url'])
+        elif char == 'd':
+            if model.owner.draft(item['url']) and not self.confirm(f'Replace the existing draft for {target}?'):
+                return True
+
+            def draft():
+                print('Claude is reading the issue and the repository (read-only tools, no saved session)...',
+                      flush=True)
+                value = owner_files.draft_scope(model.owner, item)
+                print(json.dumps(value['scope'], indent=2))
+                print(f"\nExpected tests: {value['expected_tests']}")
+                if value.get('notes'):
+                    print('Check before approving: ' + value['notes'])
+                return 0
+            self.outside(f'draft a scope with Claude · {target}', draft)
+        elif char == 'e':
+            path = model.owner.draft_path(item['url'])
+            if not path.is_file():
+                model.message = 'Draft a scope first (d).'
+                return True
+            curses.def_prog_mode()
+            curses.endwin()
+            owner_files.edit_file(path)
+            curses.reset_prog_mode()
+            self.stdscr.clear()
+            model.message = 'Draft saved.' if model.owner.draft(item['url']) else 'The draft is not valid JSON now.'
+            model.refresh_if_changed(force=True)
+        elif char in ('p', 'a'):
+            commit = model.enrollment_commit()
+            if not commit:
+                model.message = 'No runtime snapshot is installed.'
+                return True
+            operation = 'enroll-propose' if char == 'p' else 'enroll-approve'
+            try:
+                argv = owner_files.enrollment_command(
+                    model.owner, item, commit, operation, model.chosen_models(),
+                    legacy=not model.engine_supports_model_choice(commit))
+            except ValueError as error:
+                model.message = str(error)
+                return True
+            if char == 'a' and not self.confirm(f'Approve the drafted scope for {target} as the next mission?'):
+                model.message = 'Cancelled.'
+                return True
+            label = ('check the scope' if char == 'p' else 'approve the mission') + f' · {target}'
+            self.outside(label, lambda: subprocess.run(argv).returncode)
+        return True
+
     def act(self, action):
         model = self.model
         decision = model.decision_for_view()
@@ -495,9 +846,14 @@ class Screen:
                 model.move(-10)
             elif key == curses.KEY_NPAGE:
                 model.move(10)
+            elif TABS[model.tab] == 'Models' and not model.detail and key in (curses.KEY_LEFT, curses.KEY_RIGHT,
+                                                                                 ord('h'), ord('l')):
+                model.cycle_model(-1 if key in (curses.KEY_LEFT, ord('h')) else 1)
+            elif TABS[model.tab] == 'Issues' and not model.detail and self.issue_key(key):
+                pass
             elif key in (curses.KEY_ENTER, 10, 13, curses.KEY_RIGHT):
                 model.open()
-            elif ord('1') <= key <= ord('4'):
+            elif ord('1') <= key <= ord(str(len(TABS))):
                 model.back()
                 model.tab = key - ord('1')
             elif key == 9:

@@ -55,10 +55,12 @@ class RoutingTests(unittest.TestCase):
 
 
 class IdentityTests(unittest.TestCase):
-    def test_ollama_names_only_pinned_models(self):
+    def test_ollama_names_a_model_only_with_its_approved_digest(self):
         self.assertEqual(lite.Ollama().model, lite.MODEL)
         self.assertEqual(lite.Ollama(model=lite.FALLBACK_MODEL, expected_digest='2' * 64).model, lite.FALLBACK_MODEL)
-        for kwargs in ({'model': 'other:latest', 'expected_digest': '2' * 64}, {'model': lite.FALLBACK_MODEL}):
+        self.assertEqual(lite.Ollama(model='ornith-1.5:9b', expected_digest='2' * 64).model, 'ornith-1.5:9b')
+        for kwargs in ({'model': lite.FALLBACK_MODEL}, {'model': 'bad tag!', 'expected_digest': '2' * 64},
+                       {'model': '', 'expected_digest': '2' * 64}):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, 'invalid_model_identity'):
                 lite.Ollama(**kwargs)
 
@@ -107,12 +109,14 @@ class ContractTests(unittest.TestCase):
         return {'change_id': 'change', 'mission_id': 'mission', 'tasks': [contract],
                 'inputs': {'bounds.py': {'role': 'production', 'sha256': SCOPE['base_sha256']}}}
 
-    def test_only_the_pinned_fallback_may_be_named_and_only_for_engineering_stages(self):
+    def test_named_models_carry_a_role_and_the_fallback_only_engineers(self):
         bound.validate_tasks(self.policy())
         bound.validate_tasks(self.policy(model=lite.FALLBACK_MODEL))
-        bound.validate_tasks(self.policy(model=lite.FALLBACK_MODEL, stage='implementation'))
-        for extra in ({'model': lite.MODEL}, {'model': 'other:latest'},
-                      {'model': lite.FALLBACK_MODEL, 'stage': 'test_authorship'}):
+        bound.validate_tasks(self.policy(model='ornith-1.5:9b', stage='implementation'))
+        bound.validate_tasks(self.policy(model='ornith-1.5:9b', model_role='engineer', stage='test_authorship'))
+        for extra in ({'model': 'bad tag!'}, {'model_role': 'engineer'},
+                      {'model': lite.FALLBACK_MODEL, 'stage': 'test_authorship'},
+                      {'model': lite.FALLBACK_MODEL, 'model_role': 'reviewer'}):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'invalid_model_identity'):
                 bound.validate_tasks(self.policy(**extra))
 
