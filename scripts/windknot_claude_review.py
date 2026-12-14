@@ -37,6 +37,21 @@ SCHEMA = {
                            'detail': {'type': 'string', 'minLength': 1, 'maxLength': 3000}}}}}}
 
 
+# Every Claude Code call runs confined: user, project and repository settings, hooks and MCP
+# servers are not loaded, the file tools cannot leave the working directory, and anything not
+# allowed up front is refused rather than asked about.
+CONFINED = ['--restricted', '--strict-mcp-config', '--permission-mode', 'dontAsk']
+# Files a read-only drafting session never needs, even inside the repository.
+SECRET_FILES = ('.env*', '**/.env*', '.git/**', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx',
+                '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/.netrc', '**/.npmrc',
+                '**/.pypirc', '**/.aws/**', '**/.ssh/**', '**/.docker/config.json')
+
+
+def secret_denials():
+    """Deny rules for SECRET_FILES; Read rules also bind Grep and Glob."""
+    return [f'Read(./{pattern})' for pattern in SECRET_FILES]
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -50,7 +65,7 @@ def claude_binary():
 
 def ask_claude(request_bytes, model=DEFAULT_MODEL, runner=subprocess.run):
     """One fresh, tool-less, unsaved Claude Code turn over the approved request bytes."""
-    command = [claude_binary(), '-p', '--tools', '', '--no-session-persistence',
+    command = [claude_binary(), '-p', *CONFINED, '--tools', '', '--no-session-persistence',
                '--model', model, '--output-format', 'json', '--system-prompt', SYSTEM_PROMPT,
                '--json-schema', json.dumps(SCHEMA)]
     with tempfile.TemporaryDirectory(prefix='windknot-claude-review-') as empty:
