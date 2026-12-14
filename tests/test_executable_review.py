@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -51,6 +52,7 @@ class RequirementExampleTests(unittest.TestCase):
 
 
 class JudgeTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'the judge runs only in the Linux offline container (SIGALRM)')
     def test_judge_runs_both_trees_with_literal_semantics(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
