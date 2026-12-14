@@ -308,7 +308,8 @@ class ScriptedReviewer:
         findings = []
         if self.reject_first and self.calls == 1:
             findings = [{'id': 'truncated-output', 'path': self.path, 'symbol': 'select',
-                         'detail': 'Remove the two-element output limit. Preserve all nonmissing values.'}]
+                         'detail': 'Remove the two-element output limit. Preserve all nonmissing values.',
+                         'counterexample': {'args': [[1, 2, 3]], 'expected': [1, 2, 3]}}]
         verdict = {'candidate_sha256': candidate,
                    'verdict': 'reject' if findings else 'accept', 'findings': findings}
         return {'model': lite.MODEL, 'done': True, 'done_reason': 'stop',
@@ -1115,6 +1116,11 @@ class DeliveryIntegrationTests(unittest.TestCase):
         result, run, engineer, reviewer = self.execute([(self.old, wrong), (wrong, self.good)], True)
         self.assert_delivered(result, run)
         self.assertEqual((engineer.calls, reviewer.calls), (2, 2))
+        # The reviewer's counterexample ran offline against the truncating candidate and was confirmed.
+        evidence = [json.loads(path.read_text()) for path in self.home.rglob('*.executable-review.json')]
+        confirmed = [item for item in evidence if item['decisions'] == [['truncated-output', 'confirmed']]]
+        self.assertEqual(len(confirmed), 1)
+        self.assertEqual(confirmed[0]['result']['candidate'][0], [False, [1, 2], None])
 
     def test_unavailable_windows_verifier_dispatches_nothing(self):
         self.value['verification']['kind'] = 'windows-python314'

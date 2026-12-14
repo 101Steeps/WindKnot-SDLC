@@ -214,10 +214,8 @@ class CandidateTests(unittest.TestCase):
             module.replace('"""Bounds."""', '"""Changed."""'),
             module.replace('import os\n', 'import os\nimport sys\n'),
             module.replace('import os\n', ''),
-            module.replace('\n\n\ndef limit', '\n\n# note\ndef limit'),
             module.replace('return 7', 'return 6'),
             module + '\n\ndef extra():\n    return 1\n',
-            module + '# outside\n',
             module + '\n\ndef limit(value):\n    return value\n',
             module.replace('def limit', '@staticmethod\ndef limit'),
             module.replace('def limit', 'async def limit'),
@@ -228,6 +226,11 @@ class CandidateTests(unittest.TestCase):
         for new in rejected:
             with self.subTest(new=new), self.assertRaisesRegex(ValueError, 'symbol_scope'):
                 run(new)
+        # Context that differs only in layout (comments, blank lines) is accepted, and only the
+        # function is taken from the response: the approved bytes outside it are kept.
+        for new in (module.replace('\n\n\ndef limit', '\n\n# note\ndef limit'), module + '# outside\n'):
+            with self.subTest(layout=new):
+                self.assertEqual(run(new)['bounds.py'], expected)
 
         header = b'# header\n\n\ndef limit(value):\n    return 1\n# tail\n'
         for suffix in ('', '\n'):
@@ -238,7 +241,12 @@ class CandidateTests(unittest.TestCase):
                     '# header\n\n\ndef limit(value):\n    return 2\n# tail\n# extra\n',
                     '\n# header\n\n\ndef limit(value):\n    return 2\n# tail\n',
                     '\ndef limit(value):\n    return 2'):
-            with self.subTest(new=new), self.assertRaisesRegex(ValueError, 'symbol_scope'):
+            with self.subTest(layout=new):
+                self.assertEqual(run(new, header)['bounds.py'], header.replace(b'return 1', b'return 2'))
+        for new in ('X = 1\n\n\ndef limit(value):\n    return 2\n# tail\n',
+                    '# header\nimport os\n\n\ndef limit(value):\n    return 2\n# tail\n',
+                    '# header\n\n\ndef limit(value):\n    return 2\n\n\ndef extra():\n    return 1\n'):
+            with self.subTest(statement=new), self.assertRaisesRegex(ValueError, 'symbol_scope'):
                 run(new, header)
         # Python counts lines only at \n: other splitlines() boundaries must fail closed.
         for char in '  \x0b\x0c\x1c\x1d\x1e\x85':
@@ -255,8 +263,10 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(run(new, tail)['bounds.py'], tail.replace(b'return 1', b'return 2'))
         for new in ('def limit(value):\n    return 2\n\n# other\n',
                     'def limit(value):\n    return 2\n\n# tail\n# extra\n',
-                    'def limit(value):\n    return 2\n# tail\n',
-                    'def limit(value):\n    return ' + '-' * 10000 + '1',
+                    'def limit(value):\n    return 2\n# tail\n'):
+            with self.subTest(layout=new):
+                self.assertEqual(run(new, tail)['bounds.py'], tail.replace(b'return 1', b'return 2'))
+        for new in ('def limit(value):\n    return ' + '-' * 10000 + '1',
                     'def limit(value):\n    return ' + '-' * 10000 + '1\n\n# tail\n',
                     'def limit(value):\n    return value' + '.x' * 50000):
             with self.subTest(new=new[:60]), self.assertRaisesRegex(ValueError, 'symbol_scope'):

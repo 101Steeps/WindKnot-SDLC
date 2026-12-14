@@ -70,7 +70,8 @@ class ReviewerSchemaTests(unittest.TestCase):
                     "id": "req-001",
                     "path": "example.py",
                     "symbol": "select",
-                    "detail": "Synthetic test finding."
+                    "detail": "Synthetic test finding.",
+                    "counterexample": {"args": [[0, None]], "expected": [0]}
                 }] if reject else []
             }
 

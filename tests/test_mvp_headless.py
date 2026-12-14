@@ -67,7 +67,8 @@ class ReliabilityTests(unittest.TestCase):
                         verdict = next(expected) if correct else 'accept'
                         findings = [] if verdict == 'accept' else [{
                             'id': 'seeded-defect', 'path': 'example.py', 'symbol': 'select',
-                            'detail': 'Synthetic fixture finding'}]
+                            'detail': 'Synthetic fixture finding',
+                            'counterexample': {'args': [[0, None]], 'expected': [0]}}]
                         return {'model': lite.MODEL, 'done': True, 'done_reason': 'stop',
                                 'message': {'content': json.dumps({
                                     'candidate_sha256': requested['candidate_sha256'],

@@ -35,11 +35,14 @@ def task(**extra):
 
 
 class RoutingTests(unittest.TestCase):
-    def test_fallback_follows_only_a_failed_primary_repair(self):
+    def test_fallback_follows_only_a_failed_primary_engineer(self):
         for args, plain, with_fallback in [
                 (('repair', 'static_candidate', 'executable_fail'), 'blocked', 'fallback'),
                 (('repair', 'partial', 'pending'), 'blocked', 'fallback'),
-                (('implementation', 'partial', 'pending'), 'blocked', 'blocked'),
+                (('implementation', 'partial', 'pending'), 'blocked', 'impl_fallback'),
+                (('implementation', 'static_candidate', 'pending'), 'author_tests', 'author_tests'),
+                (('impl_fallback', 'static_candidate', 'pending'), 'author_tests', 'author_tests'),
+                (('impl_fallback', 'partial', 'pending'), 'blocked', 'blocked'),
                 (('tests', 'static_candidate', 'executable_fail'), 'repair', 'repair'),
                 (('repair', 'static_candidate', 'executable_pass'), 'complete', 'complete'),
                 (('fallback', 'static_candidate', 'pending'), 'validate', 'validate'),
@@ -104,11 +107,12 @@ class ContractTests(unittest.TestCase):
         return {'change_id': 'change', 'mission_id': 'mission', 'tasks': [contract],
                 'inputs': {'bounds.py': {'role': 'production', 'sha256': SCOPE['base_sha256']}}}
 
-    def test_only_the_pinned_fallback_may_be_named_and_only_for_executable_repair(self):
+    def test_only_the_pinned_fallback_may_be_named_and_only_for_engineering_stages(self):
         bound.validate_tasks(self.policy())
         bound.validate_tasks(self.policy(model=lite.FALLBACK_MODEL))
+        bound.validate_tasks(self.policy(model=lite.FALLBACK_MODEL, stage='implementation'))
         for extra in ({'model': lite.MODEL}, {'model': 'other:latest'},
-                      {'model': lite.FALLBACK_MODEL, 'stage': 'implementation'}):
+                      {'model': lite.FALLBACK_MODEL, 'stage': 'test_authorship'}):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'invalid_model_identity'):
                 bound.validate_tasks(self.policy(**extra))
 
