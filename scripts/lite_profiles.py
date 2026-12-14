@@ -118,8 +118,8 @@ def replace_symbol(name, before, symbol, edit):
         raise ValueError('symbol_scope') from None
     if (len(parsed.body) != 1 or parsed.body[0].lineno != 1
             or parsed.body[0].end_lineno != len(new.splitlines())):
-        # A whole-module response is reduced to its approved function only when every
-        # byte outside that function equals the approved source outside its function.
+        # A whole-module response is reduced to its approved function only when everything
+        # outside that function matches the approved source (byte-equal, or AST-equal below).
         found = [item for item in parsed.body if getattr(item, 'name', None) == symbol]
         require(len(found) == 1 and isinstance(found[0], ast.FunctionDef)
                 and not found[0].decorator_list, 'symbol_scope')
@@ -127,9 +127,14 @@ def replace_symbol(name, before, symbol, edit):
         # AST line numbers count only \n; any other splitlines() boundary would misalign them.
         require(len(response) == new.count('\n') + 1
                 and len(lines) == source.count('\n') + (not source.endswith('\n')), 'symbol_scope')
-        require(''.join(response[:found[0].lineno - 1]) == ''.join(lines[:node.lineno - 1])
-                and ''.join(response[found[0].end_lineno:]).rstrip('\n')
-                == ''.join(lines[node.end_lineno:]).rstrip('\n'), 'symbol_scope')
+        exact = (''.join(response[:found[0].lineno - 1]) == ''.join(lines[:node.lineno - 1])
+                 and ''.join(response[found[0].end_lineno:]).rstrip('\n')
+                 == ''.join(lines[node.end_lineno:]).rstrip('\n'))
+        # The echoed context may differ only in layout (blank lines, comments, quoting): every other top-level
+        # statement must be AST-equal, in order, to the approved source. Only the function is taken from the
+        # response; the approved bytes outside it are kept, so nothing outside the function can change.
+        outside = lambda body, keep: [ast.dump(item) for item in body if item is not keep]
+        require(exact or outside(parsed.body, found[0]) == outside(tree.body, node), 'symbol_scope')
         new = ''.join(response[found[0].lineno - 1:found[0].end_lineno]).rstrip('\n')
         try:
             parsed = ast.parse(new, feature_version=(3, 11))
@@ -296,7 +301,8 @@ def validate_tasks(policy):
         if task['route'] == 'local_model':
             require(task.get('cloud_implementation_authorised', False) is False and 'registration' not in task)
             require('model' not in task or (task['model'] == core.FALLBACK_MODEL
-                                            and task['stage'] == 'executable_repair'), 'invalid_model_identity')
+                                            and task['stage'] in ('executable_repair', 'implementation')),
+                    'invalid_model_identity')
         else:
             registration = task['registration']
             require(registration['origin'] in {'cloud_model', 'human', 'reused_artifact', 'unknown', 'deterministic'} and

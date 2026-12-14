@@ -3,6 +3,9 @@ def next_action(phase, status, execution, fallback=False):
     action = _next_action(phase, status, execution)
     if action == "blocked" and fallback and phase == "repair":
         return "fallback"
+    # A statically failed implementation also gets one fallback-engineer implementation.
+    if action == "blocked" and fallback and phase == "implementation" and status != "static_candidate":
+        return "impl_fallback"
     return action
 
 
@@ -13,7 +16,7 @@ def _next_action(phase, status, execution):
     if status != "static_candidate":
         return "blocked"
     
-    if phase == "implementation" and execution == "pending":
+    if phase in ("implementation", "impl_fallback") and execution == "pending":
         return "author_tests"
     
     if phase in ("tests", "repair", "fallback") and execution == "pending":

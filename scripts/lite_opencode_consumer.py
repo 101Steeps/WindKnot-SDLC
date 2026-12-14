@@ -21,7 +21,7 @@ IMAGE = 'sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 GIT_IMAGE = 'sha256:acb7243cabea678dc927ec9020c633d3d82b37b86b1bbcd49dd3f95f6b77ba89'
 PY314_REPOSITORY_IMAGE = 'sha256:f0280f6299789bf8b54c1917011c2fc408531897e58d1fddca3bcd08eb1e1699'
 MAX_BASELINE_RED_ATTEMPTS = 2
-PHASES = ('implementation', 'tests', 'repair', 'fallback')
+PHASES = ('implementation', 'impl_fallback', 'tests', 'repair', 'fallback')
 DOCKER = 'docker'
 DOCKER_HOST = None
 DOCKER_CONFIG = None
@@ -156,7 +156,7 @@ class ConsumerTask:
                                        'driver': lite.sha(self.driver), 'image': IMAGE}))
 
     def run_id(self, phase):
-        return self.proposal + '-' + {'implementation': 'impl', 'fallback': 'fb'}.get(phase, phase)
+        return self.proposal + '-' + {'implementation': 'impl', 'fallback': 'fb', 'impl_fallback': 'ifb'}.get(phase, phase)
 
     def fallback_enabled(self):
         return (getattr(self, 'fallback_digest', None) is not None
@@ -181,12 +181,13 @@ class ConsumerTask:
                                  {p: data['sha256'] for p, data in inputs.items()})[name]}
         task = {'id': run, 'route': 'local_model', 'profile': 'test_only' if test_stage else 'bounded_functional',
                 'stage': {'implementation': 'implementation', 'tests': 'test_authorship',
-                          'repair': 'executable_repair', 'fallback': 'executable_repair'}[phase],
+                          'repair': 'executable_repair', 'fallback': 'executable_repair',
+                          'impl_fallback': 'implementation'}[phase],
                 'requirement': self.spec['test_requirement' if test_stage else 'requirement'],
                 'allowed_edits': {name: scope},
                 'required_checks': [self.run_id('red'),
                                     self.run_id(phase if phase in ('repair', 'fallback') else 'check')]}
-        if phase == 'fallback':
+        if phase in ('fallback', 'impl_fallback'):
             task['model'] = lite.FALLBACK_MODEL
         if test_stage:
             task['allowed_imports'] = ['unittest', self.spec['module']]
@@ -299,7 +300,7 @@ class ConsumerTask:
         require(path.read_bytes() == raw, 'contract_changed')
         expected = getattr(self, 'engineer_digest', None)
         client = getattr(self, 'client', None)
-        if phase == 'fallback':
+        if phase in ('fallback', 'impl_fallback'):
             require(self.fallback_enabled(), 'fallback_not_configured')
             client = getattr(self, 'fallback_client', None)
             if client is None:
@@ -587,7 +588,7 @@ class ConsumerTask:
 
     def progress(self):
         self.directory.mkdir(parents=True, exist_ok=True)
-        for _ in range(8):
+        for _ in range(10):
             if self.local_policy:
                 local.admission(self.proposal)
             phase, receipt = self.current()
@@ -601,7 +602,8 @@ class ConsumerTask:
                 self.evaluate(phase, receipt)
             else:
                 self.start({'implement': 'implementation', 'author_tests': 'tests', 'repair': 'repair',
-                            'fallback': 'fallback'}[action], receipt)
+                            'fallback': 'fallback', 'impl_fallback': 'impl_fallback'}[action],
+                           None if action == 'impl_fallback' else receipt)
         return self.status()
 
 
