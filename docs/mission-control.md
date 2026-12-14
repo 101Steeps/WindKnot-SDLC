@@ -45,3 +45,21 @@ Windows Hello is available (`UserConsentVerifier` and `KeyCredentialManager` are
 | Cross-origin page targets the loopback port | `Host`/`Origin` pinning, no CORS, CSRF token and a cookie set with `SameSite=Strict` |
 | A same-user process with shell access | Out of scope, as for the existing terminal route; local agents get no shell or file write outside admitted scope |
 | Server or engine interrupted mid-approval | Fails closed and grants nothing; the terminal route stays available |
+
+## Using Mission Control (read-only, Phase 2)
+
+```sh
+<install>/bin/windknot gui            # prints a one-time link; open it in a browser
+<install>/bin/windknot api missions   # the same projections as JSON
+```
+
+`windknot gui` serves Mission Control on `127.0.0.1` with a random port and prints a one-time bootstrap link. The link is exchanged for an `HttpOnly`, `SameSite=Strict` session cookie and can't be reused. With WSL mirrored networking, the same link opens from a Windows browser or from OpenCode's built-in browser pane.
+
+The read-only release shows:
+
+- **Overview:** pending decisions, missions in progress, local token use, configured models by role (engineer, fallback engineer, reviewer, OpenCode planner) with their installed and loaded state, runtime channel, and blockers with plain-language explanations.
+- **Approvals:** every decision the engine is waiting on, derived only from recorded state. The buttons stay disabled until the owner-action phase.
+- **Missions:** each issue with its scope, status, stage, models and tokens. Opening one shows the run timeline (model, tokens and time per call), gates and evidence, review findings with their executable-check outcome, trusted integration results and the candidate diff.
+- **Activity:** runtime lifecycle events.
+
+The view refreshes when recorded state changes. Projections take no locks, write nothing, start no inference, and redact the installation and home paths.

@@ -831,11 +831,37 @@ def main():
                      'test-requirement', 'regression-args', 'regression-baseline',
                      'regression-expected', 'compatibility'):
             enroll.add_argument('--' + flag)
+    api = commands.add_parser('api')
+    api.add_argument('resource', choices=('runtime', 'models', 'missions', 'mission', 'decisions', 'events'))
+    api.add_argument('mission', nargs='?')
+    api.add_argument('--install-root', type=Path)
+    gui = commands.add_parser('gui')
+    gui.add_argument('--install-root', type=Path)
+    gui.add_argument('--port', type=int, default=0)
     standing = commands.add_parser('standing-policy-approve')
     standing.add_argument('--candidate', required=True, metavar='COMMIT')
     standing.add_argument('--standing-policy', required=True, type=Path)
     args = parser.parse_args()
     home = Path(__file__).resolve().parents[1]
+    if args.command in ('api', 'gui'):
+        # Read-only projections: no locks, no inference, no state changes.
+        root = args.install_root or home
+        if not root.is_absolute() or not (root / 'install.json').is_file():
+            print('WindKnot blocked: install_root_invalid', file=sys.stderr)
+            return 1
+        if args.command == 'gui':
+            from windknot_mission_control import serve
+            serve(root, args.port)
+            return 0
+        from windknot_projection import Projection
+        projection = Projection(root)
+        value = (projection.mission(args.mission or '') if args.resource == 'mission'
+                 else getattr(projection, args.resource)())
+        if value is None:
+            print('WindKnot blocked: mission_not_found', file=sys.stderr)
+            return 1
+        print(json.dumps(value, indent=2, allow_nan=False))
+        return 0
     if args.command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve',
                         'reconcile-integration', 'hybrid-prepare', 'hybrid-continue') and args.install_root is not None:
         if not args.install_root.is_absolute() or not args.candidate:

@@ -41,8 +41,10 @@ def install(source, destination):
         root.mkdir(mode=0o700)
         (root / 'bin').mkdir(mode=0o700)
         for name in ('windknot_runtime.py', 'windknot_store.py',
-                     'lite_mission.py', 'pragmatic_admission.py'):
+                     'lite_mission.py', 'pragmatic_admission.py',
+                     'windknot_projection.py', 'windknot_mission_control.py'):
             shutil.copyfile(source / 'scripts' / name, root / 'bin' / name)
+        shutil.copytree(source / 'scripts' / 'mission_control', root / 'bin' / 'mission_control')
         qualification_runtime = root / 'bin' / 'qualification-runtime'
         qualification_runtime.mkdir(mode=0o700)
         for name in QUALIFICATION_MODULES:
