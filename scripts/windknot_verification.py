@@ -953,7 +953,7 @@ def reviewer_response_schema(task, receipt):
                     'type': 'object',
                     'additionalProperties': False,
                     'required': [
-                        'id', 'path', 'symbol', 'detail'
+                        'id', 'path', 'symbol', 'detail', 'counterexample'
                     ],
                     'properties': {
                         'id': {
@@ -970,6 +970,13 @@ def reviewer_response_schema(task, receipt):
                         'symbol': {
                             'type': 'string',
                             'enum': [task.spec['symbol']],
+                        },
+                        # Every finding carries one executable counterexample.
+                        'counterexample': {
+                            'type': 'object', 'additionalProperties': False,
+                            # Typed JSON, not JSON-in-a-string, so the literal is always well formed.
+                            'required': ['args', 'expected'],
+                            'properties': {'args': {'type': 'array', 'maxItems': 8}, 'expected': {}},
                         },
                         'detail': {
                             'type': 'string',
@@ -996,7 +1003,11 @@ def review_candidate(task, receipt, verification, value, client=None):
     require(digest(patch) == receipt['candidate_sha256'], 'review_candidate_changed')
     prompt = consumer.encode({
         'instruction': 'Independent read-only review. Return JSON with candidate_sha256, verdict '
-                       '(accept or reject), findings. Each finding has exactly id, path, symbol, detail. '
+                       '(accept or reject), findings. Each finding has exactly id, path, symbol, detail, counterexample. '
+                       'The counterexample is one call that exposes the defect: args is the array of positional '
+                       'arguments (a single list argument is written [[1, 2]]) and expected is the value the '
+                       'requirement demands. It is executed offline against the candidate; a finding whose '
+                       'counterexample the candidate already satisfies is discarded. '
 'Finding IDs must contain only lowercase ASCII letters, digits and hyphens, '
 'with 1 to 60 characters, for example req-001. '
 'Use the exact approved source path and symbol supplied below. '
@@ -1037,19 +1048,246 @@ def review_candidate(task, receipt, verification, value, client=None):
             and isinstance(verdict['findings'], list) and len(verdict['findings']) <= 4,
             'invalid_review')
     for finding in verdict['findings']:
-        require(isinstance(finding, dict) and set(finding) == {'id', 'path', 'symbol', 'detail'}
+        require(isinstance(finding, dict) and set(finding) == {'id', 'path', 'symbol', 'detail', 'counterexample'}
                 and isinstance(finding['id'], str) and re.fullmatch(r'[a-z0-9-]{1,60}', finding['id'])
                 and finding['path'] == task.spec['source']
                 and finding['symbol'] == task.spec['symbol']
-                and isinstance(finding['detail'], str) and 0 < len(finding['detail']) <= 1000,
+                and isinstance(finding['detail'], str) and 0 < len(finding['detail']) <= 1000
+                and isinstance(finding['counterexample'], dict)
+                and set(finding['counterexample']) == {'args', 'expected'}
+                and isinstance(finding['counterexample']['args'], list)
+                and len(finding['counterexample']['args']) <= 8,
                 'invalid_review_finding')
     require((verdict['verdict'] == 'accept') == (not verdict['findings']),
             'inconsistent_review')
+    checked = executable_review(task, receipt, verdict, artifacts)
+    if checked != verdict:
+        # The executed verdict is stored as a derived response; the model's raw response stays bound beside it.
+        verdict = checked
+        raw = json.dumps(verdict, sort_keys=True).encode('utf-8')
+        derived = artifacts / (digest(raw) + '.response.json')
+        if not derived.exists():
+            consumer.save_new(derived, raw)
     return verdict, {'review_context_id': review_context_id,
                      'response_sha256': digest(raw), 'prompt_sha256': digest(prompt),
                      'model_digest': review['digest'], 'observed_identity': client.identity,
                      'input_tokens': response.get('prompt_eval_count'),
                      'output_tokens': response.get('eval_count')}
+
+
+# Runs inside the offline consumer container as _check_consumer.py beside _cases.json and the two trees. Each tree (candidate, original) is run in
+# a fresh isolated interpreter; each case has a one-second alarm. Output: one JSON line on stdout.
+EXECUTABLE_REVIEW_JUDGE = r"""
+import importlib, json, os, signal, subprocess, sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+def same(left, right, typed):
+    if not typed:
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same(a, b, typed) for a, b in zip(left, right))
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same(left[k], right[k], typed) for k in left)
+    return left == right
+
+def tree(name):
+    with open(os.path.join(ROOT, '_cases.json')) as stream:
+        config = json.load(stream)
+    sys.path.insert(0, os.path.join(ROOT, name, config['import_root']))
+    try:
+        function = getattr(importlib.import_module(config['module']), config['symbol'])
+    except BaseException as error:
+        return [[False, None, 'load:' + type(error).__name__]] * len(config['cases'])
+    def alarm(*_):
+        raise TimeoutError()
+    signal.signal(signal.SIGALRM, alarm)
+    rows = []
+    for case in config['cases']:
+        try:
+            signal.alarm(1)
+            try:
+                value = function(*case['args'])
+            finally:
+                signal.alarm(0)
+            try:
+                actual = json.loads(json.dumps(value, allow_nan=False))
+            except (TypeError, ValueError):
+                rows.append([False, None, 'unserialisable']); continue
+            rows.append([same(value, case['expected'], config['typed']), actual, None])
+        except BaseException as error:
+            rows.append([False, None, type(error).__name__])
+    return rows
+
+if sys.argv[1] == 'tree':
+    print(json.dumps(tree(sys.argv[2])))
+else:
+    result = {}
+    for name in ('candidate', 'original'):
+        run = subprocess.run([sys.executable, '-I', '-B', __file__, 'tree', name], capture_output=True, timeout=12)
+        result[name] = json.loads(run.stdout.decode('utf-8').strip().splitlines()[-1])
+    print(json.dumps(result))
+"""
+
+MAX_REVIEW_EXAMPLES = 8
+
+
+def requirement_examples(requirement, symbol, parameters):
+    """Literal examples stated in the requirement text: `f(args) => value`, `f(args) == value`, `>>> f(args)` with
+    the value on the next line, and `f(args) returns X but ... expected Y` (Y is the example; X describes the bug)."""
+    def literal(text):
+        try:
+            return True, ast.literal_eval(text.strip().rstrip('.,;'))
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            return False, None
+    found, lines = [], requirement.splitlines()
+    for number, line in enumerate(lines):
+        for match in re.finditer(r'(?<![\w.])%s\s*\(' % re.escape(symbol), line):
+            depth = 0
+            for end in range(match.end() - 1, len(line)):
+                depth += line[end] == '('
+                depth -= line[end] == ')'
+                if depth == 0:
+                    break
+            else:
+                continue
+            call, rest = line[match.start():end + 1], line[end + 1:]
+            stated = re.match(r'\s*`?\s*(?:=>|==|->|returns|should return|should be|gives)\s*`?(.+?)`?\s*'
+                              r'(?:$|;|\s(?:but|and|because|so)\b)', rest)
+            value = (stated.group(1) if stated else
+                     lines[number + 1] if line.lstrip().startswith('>>>') and number + 1 < len(lines) else None)
+            if value is None:
+                continue
+            ok, expected = literal(value)
+            if re.match(r'\s*`?\s*returns', rest) and re.search(r'\b(but|instead|should|expected|must)\b', rest):
+                fixed = re.search(r'(?:expected|should (?:return|be)|must (?:return|be))\s*:?\s*`?([^`;]+?)`?\s*'
+                                  r'(?:$|;|\.\s|\.$|\s(?:and|because|since)\b)', rest)
+                ok, expected = literal(fixed.group(1)) if fixed else (False, None)
+            if not ok:
+                continue
+            try:
+                node = ast.parse(call, mode='eval').body
+                args = [ast.literal_eval(item) for item in node.args]
+                keywords = {item.arg: ast.literal_eval(item.value) for item in node.keywords}
+            except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                continue
+            if any(isinstance(item, ast.Starred) for item in node.args):
+                continue
+            if keywords:
+                names = parameters[len(args):len(args) + len(keywords)]
+                if None in keywords or sorted(names) != sorted(keywords):
+                    continue
+                args += [keywords[name] for name in names]
+            case = {'args': args, 'expected': expected}
+            if json.loads(json.dumps(case)) == case and case not in found:
+                found.append(case)
+    return found[:MAX_REVIEW_EXAMPLES]
+
+
+def run_review_cases(task, receipt, cases, artifacts):
+    """Run cases against the candidate and the approved original in the offline consumer container."""
+    base = consumer.read_inputs(task.policy('implementation', None))
+    candidate = dict(base)
+    for path, expected in receipt['candidate_inventory'].items():
+        if expected is not None:
+            data = consumer.safe(lite.STORE / receipt['run_id'] / 'scratch' / path).read_bytes()
+            require(lite.sha(data) == expected, 'stale_execution_evidence')
+            candidate[path] = data
+    files = {'_check_consumer.py': EXECUTABLE_REVIEW_JUDGE.encode('utf-8'),
+             '_cases.json': encode({'import_root': task.selector['import_root'], 'module': task.selector['module'],
+                                    'symbol': task.selector['symbol'], 'cases': cases,
+                                    'typed': task.spec.get('comparison') == 'type_sensitive'})}
+    files.update({'original/' + path: data for path, data in base.items() if data is not None})
+    files.update({'candidate/' + path: data for path, data in candidate.items() if data is not None})
+    with TemporaryDirectory(dir=task.directory) as temporary:
+        target = Path(temporary) / 'snapshot'
+        consumer.snapshot(target, files)
+        outcome, stdout, stderr = consumer.offline(target, 'review', task.image, isolated=True)
+    require(outcome == 0, 'executable_review_failed')
+    result = lite.strict_json(stdout.decode('utf-8').strip().splitlines()[-1])
+    require(isinstance(result, dict) and set(result) == {'candidate', 'original'}
+            and all(isinstance(result[name], list) and len(result[name]) == len(cases) for name in result),
+            'executable_review_failed')
+    return result
+
+
+def executable_review(task, receipt, verdict, artifacts):
+    """Run each finding's counterexample, and the requirement's own literal examples, against the candidate offline.
+
+    A finding whose counterexample the candidate already satisfies is refuted and dropped. A confirmed finding gains
+    the observed result. A finding that cannot be executed stands. A requirement example that both the original
+    and the candidate fail becomes a finding, because the visible regression cases did not cover it. Any judge
+    failure leaves the model's verdict unchanged."""
+    selector = getattr(task, 'selector', None)
+    if getattr(task, 'git_selector', False) or not isinstance(selector, dict) \
+            or not {'import_root', 'module', 'symbol'} <= set(selector):
+        return verdict
+    try:
+        original = consumer.read_inputs(task.policy('implementation', None)).get(task.spec['source'])
+        tree = ast.parse(original or b'')
+        parameters = next(item for item in tree.body if isinstance(item, ast.FunctionDef)
+                          and item.name == task.selector['symbol']).args
+        parameters = [item.arg for item in parameters.posonlyargs + parameters.args]
+    except Exception:
+        # Without the approved original there is nothing to execute against; the model's verdict stands.
+        return verdict
+    cases, plan = [], []
+    for finding in verdict['findings']:
+        args = finding['counterexample']['args']
+        expected = finding['counterexample']['expected']
+        shapes = [args] + ([[args]] if len(args) > 1 else [])
+        plan.append([finding, len(cases), len(shapes)])
+        cases += [{'args': shape, 'expected': expected} for shape in shapes]
+    examples = requirement_examples(task.spec['requirement'], task.selector['symbol'], parameters)
+    example_start = len(cases)
+    cases += examples
+    if not cases:
+        return verdict
+    try:
+        result = run_review_cases(task, receipt, cases, artifacts)
+    except Exception:
+        # The judge only ever narrows or sharpens findings; without its evidence the model's verdict stands.
+        return verdict
+    kept, log = [], []
+    for finding, index, count in plan:
+        row, call = result['candidate'][index], cases[index]
+        if row[2] == 'TypeError' and count == 2 and result['candidate'][index + 1][2] != 'TypeError':
+            row, call = result['candidate'][index + 1], cases[index + 1]
+        if row[2] is not None and (row[2] == 'TypeError' or row[2].startswith('load:')):
+            log.append([finding['id'], 'unexecutable_kept'])
+            kept.append(finding)
+        elif row[0]:
+            log.append([finding['id'], 'refuted'])
+        else:
+            log.append([finding['id'], 'confirmed'])
+            observed = json.dumps(row[1]) if row[2] is None else row[2]
+            kept.append({**finding, 'detail': (finding['detail'] + ' Counterexample confirmed: args='
+                                               + json.dumps(call['args']) + ' expected=' + json.dumps(call['expected'])
+                                               + ' actual=' + observed)[:1000]})
+    for number, example in enumerate(examples):
+        row = result['candidate'][example_start + number]
+        before = result['original'][example_start + number]
+        if row[0] or before[0] or (before[2] or '').startswith('load:'):
+            continue
+        observed = json.dumps(row[1]) if row[2] is None else row[2]
+        log.append(['requirement-example-%d' % (number + 1), 'unmet'])
+        if len(kept) < 4:
+            kept.append({'id': 'requirement-example-%d' % (number + 1), 'path': task.spec['source'],
+                         'symbol': task.selector['symbol'],
+                         'counterexample': example,
+                         'detail': ('The requirement states ' + task.selector['symbol'] + '(*'
+                                    + json.dumps(example['args']) + ') == ' + json.dumps(example['expected'])
+                                    + ', but the candidate gives ' + observed + '.')[:1000]})
+    evidence = encode({'candidate_sha256': receipt['candidate_sha256'], 'cases': cases, 'result': result,
+                       'decisions': log})
+    path = artifacts / (digest(evidence) + '.executable-review.json')
+    if not path.exists():
+        consumer.save_new(path, evidence)
+    if not kept:
+        return {**verdict, 'verdict': 'accept', 'findings': []}
+    return {**verdict, 'verdict': 'reject', 'findings': kept}
 
 
 def qualification_scope_sha256(repository, scope):
