@@ -41,7 +41,9 @@ def install(source, destination):
         root.mkdir(mode=0o700)
         (root / 'bin').mkdir(mode=0o700)
         for name in ('windknot_runtime.py', 'windknot_store.py',
-                     'lite_mission.py', 'pragmatic_admission.py'):
+                     'lite_mission.py', 'pragmatic_admission.py',
+                     'windknot_projection.py', 'windknot_tui.py', 'windknot_owner.py',
+                     'windknot_claude_review.py'):
             shutil.copyfile(source / 'scripts' / name, root / 'bin' / name)
         qualification_runtime = root / 'bin' / 'qualification-runtime'
         qualification_runtime.mkdir(mode=0o700)
@@ -51,6 +53,7 @@ def install(source, destination):
         launcher.write_text('#!/bin/sh\n'
                             'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1\n'
                             'case "$1" in\n'
+                            '  "") set -- tui ;;\n'
                             '  status|doctor) command=$1; shift; set -- "$command" --headless "$@" ;;\n'
                             'esac\n'
                             'exec ' + shlex.quote(sys.executable) +

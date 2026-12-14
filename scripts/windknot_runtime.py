@@ -787,7 +787,7 @@ def main():
     choice.add_argument('--candidate', metavar='COMMIT')
     choice.add_argument('--dev', metavar='COMMIT')
     for command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve',
-                    'reconcile-integration', 'hybrid-prepare', 'hybrid-continue'):
+                    'reconcile-integration', 'hybrid-prepare', 'hybrid-continue', 'claude-review'):
         operation = commands.add_parser(command)
         operation.add_argument('issue_url')
         operation.add_argument('--candidate', metavar='COMMIT')
@@ -823,6 +823,10 @@ def main():
         enroll.add_argument('--expected-tests', type=int)
         enroll.add_argument('--review-qualification', type=Path)
         enroll.add_argument('--cloud-review', action='store_true')
+        enroll.add_argument('--cloud-reviewer', choices=('codex', 'claude'))
+        enroll.add_argument('--engineer-model')
+        enroll.add_argument('--fallback-model')
+        enroll.add_argument('--reviewer-model')
         enroll.add_argument('--docker', type=Path)
         enroll.add_argument('--gitleaks', type=Path)
         enroll.add_argument('--author-name')
@@ -831,13 +835,38 @@ def main():
                      'test-requirement', 'regression-args', 'regression-baseline',
                      'regression-expected', 'compatibility'):
             enroll.add_argument('--' + flag)
+    api = commands.add_parser('api')
+    api.add_argument('resource', choices=('runtime', 'models', 'missions', 'mission', 'decisions', 'events'))
+    api.add_argument('mission', nargs='?')
+    api.add_argument('--install-root', type=Path)
+    tui = commands.add_parser('tui')
+    tui.add_argument('--install-root', type=Path)
     standing = commands.add_parser('standing-policy-approve')
     standing.add_argument('--candidate', required=True, metavar='COMMIT')
     standing.add_argument('--standing-policy', required=True, type=Path)
     args = parser.parse_args()
     home = Path(__file__).resolve().parents[1]
+    if args.command in ('api', 'tui'):
+        # Read-only projections: no locks, no inference, no state changes.
+        root = args.install_root or home
+        if not root.is_absolute() or not (root / 'install.json').is_file():
+            print('WindKnot blocked: install_root_invalid', file=sys.stderr)
+            return 1
+        if args.command == 'tui':
+            from windknot_tui import main as tui
+            return tui(root)
+        from windknot_projection import Projection
+        projection = Projection(root)
+        value = (projection.mission(args.mission or '') if args.resource == 'mission'
+                 else getattr(projection, args.resource)())
+        if value is None:
+            print('WindKnot blocked: mission_not_found', file=sys.stderr)
+            return 1
+        print(json.dumps(value, indent=2, allow_nan=False))
+        return 0
     if args.command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve',
-                        'reconcile-integration', 'hybrid-prepare', 'hybrid-continue') and args.install_root is not None:
+                        'reconcile-integration', 'hybrid-prepare', 'hybrid-continue',
+                        'claude-review') and args.install_root is not None:
         if not args.install_root.is_absolute() or not args.candidate:
             print('WindKnot blocked: explicit_install_root_requires_candidate', file=sys.stderr)
             return 1
@@ -875,6 +904,12 @@ def main():
                 arguments.append('--scoped-verification')
             if args.cloud_review:
                 arguments.append('--cloud-review')
+            for flag, value in (('--cloud-reviewer', args.cloud_reviewer),
+                                ('--engineer-model', args.engineer_model),
+                                ('--fallback-model', args.fallback_model),
+                                ('--reviewer-model', args.reviewer_model)):
+                if value is not None:
+                    arguments.extend([flag, value])
             for flag, value in (('--expected-tests', args.expected_tests),
                                 ('--review-qualification', args.review_qualification),
                                 ('--docker', args.docker), ('--gitleaks', args.gitleaks),
@@ -898,7 +933,25 @@ def main():
                 cwd=source, timeout=60)
             return result.returncode
         elif command in ('run', 'resume', 'run-status', 'integrate', 'review-submit', 'resolve',
-                         'reconcile-integration', 'hybrid-prepare', 'hybrid-continue'):
+                         'reconcile-integration', 'hybrid-prepare', 'hybrid-continue', 'claude-review'):
+            if command == 'claude-review':
+                # Ask Claude over the engine's own approved request, then submit the report
+                # through review-submit, which validates every binding before recording it.
+                from windknot_claude_review import review
+                from windknot_projection import Projection
+                summary = Projection(home).issue_for_url(args.issue_url)
+                if summary is None or summary['status'] != 'AWAITING_CLOUD_REVIEW':
+                    raise Blocked('cloud_review_not_pending')
+                report_path = home / 'state' / 'cloud-reviews' / (summary['id'] + '.claude.json')
+                print('Asking Claude to review the candidate (tools disabled, no saved session)...', flush=True)
+                try:
+                    report = review(home / 'state' / 'issues' / summary['id'], report_path)
+                except ValueError as error:
+                    raise Blocked(str(error)) from None
+                print('Claude verdict: %s - %s' % (report['verdict'], report['summary']), flush=True)
+                for finding in report['findings']:
+                    print('  [%s] %s' % (finding['id'], finding['detail']), flush=True)
+                command, args.review_file = 'review-submit', report_path
             selected_policy, _ = load_policy(home, headless=True)
             if not is_sha(selected_policy.get('consumer_sha256')):
                 raise Blocked('consumer_capability_not_approved')

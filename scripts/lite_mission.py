@@ -85,6 +85,13 @@ def safe_file(root, name):
     return current
 
 
+MODEL_TAG = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63})?')
+
+
+def model_tag(value):
+    return isinstance(value, str) and MODEL_TAG.fullmatch(value) is not None
+
+
 class Ollama:
     accepts_proposal_schema = True
 
@@ -98,7 +105,9 @@ class Ollama:
         if expected_digest is not None and not re.fullmatch(r'[a-f0-9]{64}', expected_digest):
             raise ValueError('invalid_model_identity')
         self.expected_digest = expected_digest
-        if model is not None and (model not in (MODEL, FALLBACK_MODEL) or expected_digest is None):
+        # Any locally installed tag may be addressed, but only together with the approved
+        # digest it must resolve to; identity is the digest, the tag is just its address.
+        if model is not None and (not model_tag(model) or expected_digest is None):
             raise ValueError('invalid_model_identity')
         self.model = MODEL if model is None else model
         self.structured_schema = structured_schema

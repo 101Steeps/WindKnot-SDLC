@@ -23,7 +23,7 @@ CASES = {
 }
 
 
-def qualify(output, model_digest, client_factory=None):
+def qualify(output, model_digest, client_factory=None, model=None):
     if re.fullmatch(r'[a-f0-9]{64}', model_digest) is None:
         raise ValueError('Full approved model digest required')
     output = output.absolute()
@@ -55,14 +55,14 @@ def qualify(output, model_digest, client_factory=None):
             client = client_factory() if client_factory else None
             verdict, usage = delivery.review_candidate(
                 task, receipt, {'kind': 'qualification-fixture', 'executable_tests': 'not_run'},
-                {'review': {'digest': model_digest}}, client)
+                {'review': {'digest': model_digest, **({'model': model} if model else {})}}, client)
             result = {'case': name, 'expected': expected, 'verdict': verdict, 'usage': usage,
                       'matched': verdict['verdict'] == expected}
             atomic_json(output / (name + '.json'), result)
             results.append(result)
         passed = all(result['matched'] for result in results)
         atomic_json(output / 'summary.json', {
-            'model': lite.MODEL, 'digest': model_digest, 'passed': passed,
+            'model': model or lite.MODEL, 'digest': model_digest, 'passed': passed,
             'cases': [result['case'] for result in results],
             'scope': 'synthetic bounded reviewer qualification; no Windows qualification'})
         if passed:
@@ -78,6 +78,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--digest', required=True)
+    parser.add_argument('--model', help='local tag of the reviewer to qualify (default: the pinned engineer)')
     parser.add_argument('--authorize-local-inference', action='store_true', required=True)
     args = parser.parse_args()
-    raise SystemExit(0 if qualify(args.output, args.digest) else 1)
+    raise SystemExit(0 if qualify(args.output, args.digest, model=args.model) else 1)

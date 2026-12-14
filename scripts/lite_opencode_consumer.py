@@ -188,7 +188,9 @@ class ConsumerTask:
                 'required_checks': [self.run_id('red'),
                                     self.run_id(phase if phase in ('repair', 'fallback') else 'check')]}
         if phase in ('fallback', 'impl_fallback'):
-            task['model'] = lite.FALLBACK_MODEL
+            task.update(model=getattr(self, 'fallback_model', None) or lite.FALLBACK_MODEL, model_role='fallback')
+        elif getattr(self, 'engineer_model', None) not in (None, lite.MODEL):
+            task.update(model=self.engineer_model, model_role='engineer')
         if test_stage:
             task['allowed_imports'] = ['unittest', self.spec['module']]
         else:
@@ -304,9 +306,10 @@ class ConsumerTask:
             require(self.fallback_enabled(), 'fallback_not_configured')
             client = getattr(self, 'fallback_client', None)
             if client is None:
-                client = lite.Ollama(expected_digest=self.fallback_digest, model=lite.FALLBACK_MODEL)
+                client = lite.Ollama(expected_digest=self.fallback_digest,
+                                     model=getattr(self, 'fallback_model', None) or lite.FALLBACK_MODEL)
         elif client is None and expected is not None:
-            client = lite.Ollama(expected_digest=expected)
+            client = lite.Ollama(expected_digest=expected, model=getattr(self, 'engineer_model', None))
         lite.run(path, run, client)
 
     def baseline_red_preflight(self):

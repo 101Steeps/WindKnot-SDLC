@@ -202,7 +202,7 @@ class ManagedConsumerCliTests(unittest.TestCase):
         import pty
         import select
         import windknot_verification as verification
-        for answer, expected in (('APPROVE ' + 'a' * 64, True), ('no', False)):
+        for answer, expected in (('y', True), ('no', False), ('APPROVE ' + 'a' * 64, False)):
             with self.subTest(expected=expected):
                 pid, master = pty.fork()
                 if pid == 0:
@@ -214,7 +214,7 @@ class ManagedConsumerCliTests(unittest.TestCase):
                 try:
                     ready, _, _ = select.select([master], [], [], 5)
                     self.assertTrue(ready, 'approval prompt timed out')
-                    self.assertIn(b'Type APPROVE', os.read(master, 4096))
+                    self.assertIn(b'Approve this decision?', os.read(master, 4096))
                     os.write(master, (answer + '\n').encode())
                     _, status = os.waitpid(pid, 0)
                     self.assertEqual(os.waitstatus_to_exitcode(status), 0)
@@ -284,7 +284,10 @@ class ManagedConsumerCliTests(unittest.TestCase):
                 'commit', '-qm', 'fixture')
             git(root, 'remote', 'add', 'origin', 'https://github.com/example/fixture.git')
             url = 'https://github.com/example/fixture/issues/7'
-            tags = {'models': [{'name': lite.MODEL, 'digest': 'a' * 64}]}
+            tags = {'models': [{'name': lite.MODEL, 'digest': 'a' * 64},
+                               {'name': 'ornith-1.5:9b', 'digest': 'b' * 64},
+                               {'name': lite.FALLBACK_MODEL, 'digest': 'c' * 64},
+                               {'name': 'remote:cloud', 'digest': 'd' * 64, 'remote_host': 'https://x'}]}
             with patch.object(verification.github, 'fetch_issue', return_value={'title': 'T', 'body': 'B'}), \
                     patch.object(lite.Ollama, 'request', return_value=tags):
                 result = verification.enrollment_proposal(root, url, 'runtime')
@@ -350,6 +353,47 @@ class ManagedConsumerCliTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'conflicting_review_profiles'):
                     verification.capability_proposal(draft, private, 2, qualification,
                         docker, scanner, 'Synthetic Owner', 'owner@example.test', cloud_review=True)
+                # Owner model choices: each role resolves to a local digest; the tag is only its address.
+                claude = verification.capability_proposal(draft, private, 2, None,
+                    docker, scanner, 'Synthetic Owner', 'owner@example.test', cloud_review='claude')
+                self.assertEqual(claude['capability']['review']['provider'], 'claude')
+                self.assertNotEqual(claude['proposal_id'], cloud['proposal_id'])
+                with self.assertRaisesRegex(ValueError, 'independent_reviewer_not_approved'):
+                    verification.capability_proposal(draft, private, 2, None, docker, scanner,
+                        'Synthetic Owner', 'owner@example.test', cloud_review='gemini')
+                self.assertNotIn('engineer_model', proposal['capability'])
+                self.assertNotIn('fallback_digest', proposal['capability'])
+                chosen_draft = verification.enrollment_proposal(root, url, 'runtime', scope,
+                                                                engineer_model='ornith-1.5:9b')
+                self.assertEqual((chosen_draft['model'], chosen_draft['model_digest']), ('ornith-1.5:9b', 'b' * 64))
+                chosen = verification.capability_proposal(chosen_draft, private, 2, None, docker, scanner,
+                    'Synthetic Owner', 'owner@example.test', cloud_review='claude',
+                    models={'fallback': lite.FALLBACK_MODEL})
+                self.assertEqual({key: chosen['capability'].get(key) for key in
+                                  ('engineer_digest', 'engineer_model', 'fallback_digest', 'fallback_model')},
+                                 {'engineer_digest': 'b' * 64, 'engineer_model': 'ornith-1.5:9b',
+                                  'fallback_digest': 'c' * 64, 'fallback_model': None})
+                other_fallback = verification.capability_proposal(draft, private, 2, None, docker, scanner,
+                    'Synthetic Owner', 'owner@example.test', cloud_review=True, models={'fallback': 'ornith-1.5:9b'})
+                self.assertEqual((other_fallback['capability']['fallback_digest'],
+                                  other_fallback['capability']['fallback_model']), ('b' * 64, 'ornith-1.5:9b'))
+                reviewer_qualification = private / 'review-c.json'
+                atomic_json(reviewer_qualification, {'digest': 'c' * 64, 'role': 'independent-review',
+                                                     'seeded_defects': 'pass', 'false_positives': 'pass'})
+                separate = verification.capability_proposal(draft, private, 2, reviewer_qualification, docker,
+                    scanner, 'Synthetic Owner', 'owner@example.test', models={'reviewer': lite.FALLBACK_MODEL})
+                self.assertEqual((separate['capability']['engineer_digest'], separate['capability']['review']['digest'],
+                                  separate['capability']['review']['model']), ('a' * 64, 'c' * 64, lite.FALLBACK_MODEL))
+                for kwargs, error in (({'models': {'reviewer': lite.FALLBACK_MODEL}}, 'reviewer_not_qualified'),
+                                      ({'models': {'fallback': 'remote:cloud'}}, 'local_model_unavailable'),
+                                      ({'models': {'fallback': 'absent:1b'}}, 'local_model_unavailable'),
+                                      ({'models': {'planner': lite.MODEL}}, 'invalid_model_identity')):
+                    with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, error):
+                        verification.capability_proposal(draft, private, 2, qualification, docker, scanner,
+                                                         'Synthetic Owner', 'owner@example.test', **kwargs)
+                with self.assertRaisesRegex(ValueError, 'conflicting_review_profiles'):
+                    verification.capability_proposal(draft, private, 2, None, docker, scanner, 'Synthetic Owner',
+                        'owner@example.test', cloud_review='claude', models={'reviewer': lite.MODEL})
                 self.assertEqual(proposal['authority'], 'none')
                 self.assertEqual(proposal['capability_sha256'], digest(encode(proposal['capability']) + b'\n'))
                 for name, data in proposal['documents'].items():
